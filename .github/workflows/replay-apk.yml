@@ -5,10 +5,12 @@ name: S2Arm replay performance APK
 
 on:
   push:
-    branches: [android/replay-perf3]
+    branches: [android/replay-perf3, android/replay-perf4]
     paths:
       - 'graphics/**'
       - 'android/**'
+      - '.github/workflows/replay-apk.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -28,14 +30,33 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build Android Docker toolchain image
-        run: |
-          docker build --platform linux/amd64 -t s2arm-android-build:1 android/docker
-          docker volume create s2arm-android-build-cache
-          docker run --rm --user 0:0 -v s2arm-android-build-cache:/cache s2arm-android-build:1 chown -R "$(id -u):$(id -g)" /cache
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-      - name: Prepare pinned sources in build cache
+      - name: Build Android Docker toolchain image (cached)
+        uses: docker/build-push-action@v6
+        with:
+          context: android/docker
+          platforms: linux/amd64
+          load: true
+          tags: s2arm-android-build:1
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Restore Android build cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/s2a-cache
+          key: s2arm-android-cache-${{ runner.os }}-${{ hashFiles('android/docker/**', 'android/codecs/build.sh', 'runtime/rewriter/prepare_deps.py', 'android/app/build.gradle*') }}
+          restore-keys: |
+            s2arm-android-cache-${{ runner.os }}-
+
+      - name: Prepare build cache volume and pinned sources
         run: |
+          mkdir -p "$RUNNER_TEMP/s2a-cache"
+          docker volume rm s2arm-android-build-cache 2>/dev/null || true
+          docker volume create --driver local --opt type=none --opt device="$RUNNER_TEMP/s2a-cache" --opt o=bind s2arm-android-build-cache
+          docker run --rm --user 0:0 -v s2arm-android-build-cache:/cache s2arm-android-build:1 chown -R "$(id -u):$(id -g)" /cache
           docker run --rm --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/src,readonly" \
             --mount "type=volume,source=s2arm-android-build-cache,target=/cache" \
@@ -46,8 +67,10 @@ jobs:
               mkdir -p "$HOME"
               bash codecs/build.sh --prepare-sources
               REWRITER_DIR="$HOME/.s2arm/run/s2arm/deps/rewriter-deps"
-              rm -rf "$REWRITER_DIR"
-              python3 /src/runtime/rewriter/prepare_deps.py "$REWRITER_DIR"
+              if [ ! -f "$REWRITER_DIR/capstone-5.0.7/src/CMakeLists.txt" ] || [ ! -f "$REWRITER_DIR/lz4-4.4.5/lz4libs/lz4.c" ]; then
+                rm -rf "$REWRITER_DIR"
+                python3 /src/runtime/rewriter/prepare_deps.py "$REWRITER_DIR"
+              fi
               test -f "$REWRITER_DIR/capstone-5.0.7/src/CMakeLists.txt"
               test -f "$REWRITER_DIR/lz4-4.4.5/lz4libs/lz4.c"
             '
