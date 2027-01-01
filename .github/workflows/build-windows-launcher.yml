@@ -182,6 +182,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Remove-Item Env:Platform -ErrorAction SilentlyContinue
           # Strip Strawberry/MSYS2/MinGW from PATH so nxfmt.py shutil.which('cc') never picks MinGW GCC
           $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and $_ -notmatch '(?i)(strawberry|msys64|mingw)' }) -join ';'
           python -c "import shutil; print('cc=', shutil.which('cc'), 'clang=', shutil.which('clang'), 'clang++=', shutil.which('clang++'))"
@@ -205,6 +206,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Remove-Item Env:Platform -ErrorAction SilentlyContinue
           $appOut = Join-Path $env:RUNNER_TEMP 'S2Arm-win-app'
           $target = Join-Path $env:RUNNER_TEMP 'S2Arm-win'
           dotnet publish launchers/windows/launcher/App/S2Arm.csproj -c Release -r win-x64 --self-contained true -p:S2ArmRelease=true -o $appOut
