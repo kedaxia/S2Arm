@@ -35,6 +35,11 @@ jobs:
         run: python3 tests/sysdata_synth_tar_test.py
       - name: 公开仓扫描（全量）
         run: python3 tools/public_repo_scan.py --repo . --ref HEAD --path . --format gate
+      - name: fork 发布策略测试（Android / Windows / fork CI）
+        run: |
+          bash tests/android_release_policy_test.sh
+          bash tests/windows_release_policy_test.sh
+          bash tests/fork_ci_policy_test.sh
   macos:
     # 私有仓 macOS 分钟按 10 倍计：私有时只在手动触发时跑，转公开后自动跑
     # fork（kedaxia/S2Arm）不构建 Mac / iPhone：macos 作业只在官方仓运行
