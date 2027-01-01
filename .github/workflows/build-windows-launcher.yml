@@ -125,9 +125,9 @@ jobs:
           if (-not (Test-Path (Join-Path $innoDir 'ISCC.exe'))) { throw "ISCC.exe not found in $innoDir" }
 
       - name: Align VC++ Redist version with hosted runner if needed
-        shell: pwsh
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Stop'
+          set -euo pipefail
           python - << 'PY'
           import hashlib, re
           from pathlib import Path
@@ -190,28 +190,32 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
-        shell: pwsh
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
           CUSTOM_TAG: ${{ inputs.release_tag }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $exe = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'dist') -Filter '*.exe' | Select-Object -First 1
-          if (-not $exe) { throw 'Setup exe not found' }
-          $sha = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
-          $dateStr = (Get-Date).ToUniversalTime().ToString('yyyyMMdd')
-          $tag = if ($env:CUSTOM_TAG) { $env:CUSTOM_TAG } else { "windows-$dateStr-r$env:GITHUB_RUN_NUMBER" }
-          $notesFile = Join-Path $env:RUNNER_TEMP 'notes.md'
-          @"
-          基于上游主线 ``96c8bfc``（2026-12-30）云端构建的 Windows x64 启动器与出包安装包（含安卓出包完整工具链，不含 Mac 端 iOS 预编壳）。
+          set -euo pipefail
+          EXE=$(find "$RUNNER_TEMP/dist" -maxdepth 1 -name '*.exe' | head -n 1)
+          test -f "$EXE"
+          NAME=$(basename "$EXE")
+          SHA=$(sha256sum "$EXE" | awk '{print $1}')
+          DATE_STR=$(date -u +%Y%m%d)
+          TAG="${CUSTOM_TAG:-windows-${DATE_STR}-r${GITHUB_RUN_NUMBER}}"
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          基于上游主线 \`96c8bfc\`（2026-12-30）云端构建的 Windows x64 启动器与出包安装包（含安卓出包完整工具链，不含 Mac 端 iOS 预编壳）。
 
           ### 相比官方 v0.8.6（2026-12-25）的 Windows 端核心更新
           - **启动器交互**：游戏库繁忙时「添加游戏」不再灰掉或无响应，显示等待任务并支持取消；删除游戏与清理缓存改为秒移回收站后台真删；Windows 诊断导出提速并收录直连抽取日志；补充杀软主动防御排查提示。
-          - **出包稳定性与硬盘保护**：Unreal ``.pak`` 游戏解码器拿不到时不再中止出包（改为黄字警告继续）；自动识别外接机械硬盘并限流防止卡死；出包结果逐条列出未编进包的补丁/金手指；修复 Switch 2 只读残留目录清理、大小写路径出包失败（#3470）与 ``nx_unpack`` zstd 帧尾误读。
-          - **安卓出包配合**：内置 12 月 25–30 日全部着色器翻译器修复（宽子组、GMEM 查表等）与 OpenGL 款 ``gl_guest`` 能力清单标记，适配新版自建安卓 APK。
+          - **出包稳定性与硬盘保护**：Unreal \`.pak\` 游戏解码器拿不到时不再中止出包（改为黄字警告继续）；自动识别外接机械硬盘并限流防止卡死；出包结果逐条列出未编进包的补丁/金手指；修复 Switch 2 只读残留目录清理、大小写路径出包失败（#3470）与 \`nx_unpack\` zstd 帧尾误读。
+          - **安卓出包配合**：内置 12 月 25–30 日全部着色器翻译器修复（宽子组、GMEM 查表等）与 OpenGL 款 \`gl_guest\` 能力清单标记，适配新版自建安卓 APK。
 
           ### 说明
           - **用途**：本安装包适用于给安卓端出包（不带 iOS/Apple TV 预编壳）。
-          - **SHA-256**：``$sha``
-          "@ | Set-Content -Path $notesFile -Encoding UTF8
-          gh release create $tag "$($exe.FullName)#$($exe.Name)" -R $env:GITHUB_REPOSITORY --target main --title "S2Arm Windows ($tag)" --notes-file $notesFile
+          - **SHA-256**：\`${SHA}\`
+          EOF
+          gh release create "$TAG" "${EXE}#${NAME}" \
+            -R "$GITHUB_REPOSITORY" \
+            --target main \
+            --title "S2Arm Windows (${TAG})" \
+            --notes-file "$RUNNER_TEMP/notes.md"
