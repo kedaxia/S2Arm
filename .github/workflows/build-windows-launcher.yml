@@ -82,7 +82,10 @@ jobs:
         with:
           global-json-file: compat/tree/global.json
 
-      - name: Setup Rust 1.99.1, Ninja, LLVM/Clang, zstd 1.5.7, rewriter deps, Inno Setup 6.7.4
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Setup Rust 1.99.1, Ninja, VS LLVM/Clang, zstd 1.5.7, rewriter deps, Inno Setup 6.7.4
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -90,19 +93,38 @@ jobs:
           # 1. Pinned Rust toolchain (tools/rust_pin.py)
           rustup toolchain install 1.99.1 --profile minimal
 
-          # 2. Ensure Ninja and Clang/Clang++ on PATH
+          # 2. Ensure Ninja and Visual Studio's matched LLVM Clang/Clang++ at front of PATH
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
             choco install ninja -y --no-progress
           }
-          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
-            $llvm = @('C:\Program Files\LLVM\bin', 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin') | Where-Object { Test-Path $_ } | Select-Object -First 1
-            if ($llvm) { Add-Content $env:GITHUB_PATH $llvm; $env:PATH = "$llvm;$env:PATH" }
+          $vsLlvm = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin\clang++.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($vsLlvm) {
+            $llvmBin = $vsLlvm.DirectoryName
+          } else {
+            $llvmBin = 'C:\Program Files\LLVM\bin'
           }
+          $ccExe = Join-Path $llvmBin 'clang.exe'
+          $cxxExe = Join-Path $llvmBin 'clang++.exe'
+          if (-not (Test-Path $cxxExe)) { throw "clang++.exe not found at $cxxExe" }
+          Add-Content $env:GITHUB_PATH $llvmBin
+          $env:PATH = "$llvmBin;$env:PATH"
+          Add-Content $env:GITHUB_ENV "CC=$ccExe"
+          Add-Content $env:GITHUB_ENV "CXX=$cxxExe"
+          Add-Content $env:GITHUB_ENV "S2A_CC=$ccExe"
+          Add-Content $env:GITHUB_ENV "S2A_CXX=$cxxExe"
           cmake --version
           ninja --version
-          clang --version
+          & $cxxExe --version
 
-          # 3. Pinned zstd-v1.5.7-win64
+          # 3. 2-second C + C++17 shared-library smoke test (verify MSVC STL + /Brepro + /EXPORT)
+          $smokeDir = Join-Path $env:RUNNER_TEMP 'clang-smoke'
+          New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
+          Set-Content -Path (Join-Path $smokeDir 't.cpp') -Value '#include <vector>'`n'#include <string>'`n'extern "C" int smoke_fn() { std::vector<std::string> v = {"ok"}; return (int)v.size(); }'
+          & $cxxExe -std=c++17 -O2 -shared -o (Join-Path $smokeDir 't.dll') (Join-Path $smokeDir 't.cpp') -Wl,/Brepro -Wl,/EXPORT:smoke_fn
+          if ($LASTEXITCODE -ne 0) { throw "Clang C++17 smoke test failed" }
+          Write-Host "Clang C++17 + MSVC STL + /Brepro smoke test OK"
+
+          # 4. Pinned zstd-v1.5.7-win64
           $zstdZip = Join-Path $env:RUNNER_TEMP 'zstd-v1.5.7-win64.zip'
           Invoke-WebRequest -Uri 'https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip' -OutFile $zstdZip
           Expand-Archive -Path $zstdZip -DestinationPath $env:RUNNER_TEMP -Force
@@ -110,12 +132,12 @@ jobs:
           if (-not (Test-Path (Join-Path $zstdDir 'zstd.exe'))) { throw "zstd.exe not found in $zstdDir" }
           Add-Content $env:GITHUB_ENV "S2A_RT_ZSTD=$zstdDir"
 
-          # 4. Pinned rewriter deps (Capstone 5.0.7 / LZ4 4.4.5)
+          # 5. Pinned rewriter deps (Capstone 5.0.7 / LZ4 4.4.5)
           $rewriterDir = Join-Path $env:RUNNER_TEMP 'rewriter-deps'
           python runtime/rewriter/prepare_deps.py $rewriterDir
           Add-Content $env:GITHUB_ENV "S2A_REWRITER_DEPS=$rewriterDir"
 
-          # 5. Pinned Inno Setup 6.7.4 (launchers/windows/installer/installer.json)
+          # 6. Pinned Inno Setup 6.7.4 (launchers/windows/installer/installer.json)
           $innoExe = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
           Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $innoExe
           $innoHash = (Get-FileHash $innoExe -Algorithm SHA256).Hash.ToLower()
