@@ -484,10 +484,10 @@ static void run_idle_window(void) {
     }
     set_wait(200, 0, 0);
 }
-static void run_drain_window(void) {
+static void check_drain_window(int opt) {
     phase("C10 提交线程清空队列的等待窗口");
     set_wait(200, 0, 0);
-    CHECK(atomic_load(&g_dq_opt) == 1, "C10: optimized queue enabled");
+    atomic_store(&g_dq_opt, opt);
     reset_sinks();
     atomic_store(&g_c8_block, 1);
     vkCmdDraw(cb_of(7), 3, 1, 0, 0);
@@ -498,7 +498,7 @@ static void run_drain_window(void) {
     first_wait_yields = -1;
     drain_yields = 0;
     vkQueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE);
-    CHECK(first_wait_yields == 2000, "C10: pending record, yields before cond_wait=%d", first_wait_yields);
+    CHECK(first_wait_yields == (opt ? 64 : 2000), "C10: pending record, yields before cond_wait=%d", first_wait_yields);
     CHECK(atomic_load(&g_executed[7]) == 1, "C10: submit returned with the record incomplete");
     printf("C10 pending record: yields before cond_wait=%d\n", first_wait_yields);
 
@@ -507,6 +507,12 @@ static void run_drain_window(void) {
     vkQueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE);
     CHECK(drain_yields == 0 && first_wait_yields == -1, "C10: empty queue yielded or entered cond_wait");
     observe_drain = 0;
+}
+
+static void run_drain_window(void) {
+    CHECK(atomic_load(&g_dq_opt) == 1, "C10: optimized queue enabled");
+    check_drain_window(0);   // 对照组仍保留完整让步窗口
+    check_drain_window(1);   // 无进展时及时睡眠，且不能提前提交
 }
 
 static _Atomic int call_count;

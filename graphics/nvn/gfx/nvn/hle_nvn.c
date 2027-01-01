@@ -4778,7 +4778,7 @@ __attribute__((weak)) int dm_thermal_now(void) { return -1; }   // Strong defini
 __attribute__((weak)) int dm_low_power_now(void) { return 0; }   // Low Power Mode (iOS front_ios.m); off on the Mac
 // Per-frame ring for the long-frame log (GPU time only arrives 8 frames late, so store first and judge later)
 #define LFN 16
-typedef struct { uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms, sw_ms, sc_ms, src_ms, sp_ms[4], wt_ms[S2A_HLW_N], pw_ms[3]; unsigned pso, lib, up, rup, src; char stl[1024]; } lf_rec;   // sw / sc: submit wall / submit-thread CPU; src: shader libraries compiled from source on the render path (nvn_helper.h, normal run 0); stl: upload stall breakdown (nvn_be_stall_take)
+typedef struct { uint64_t f; double fr, nv, work_ms, thread_ms, t_s, make_ms, up_mb, up_ms, sw_ms, sc_ms, src_ms, sp_ms[4], wt_ms[S2A_HLW_N], pw_ms[3]; unsigned pso, lib, up, rup, src; char stl[1024]; } lf_rec;   // sw / sc: submit wall / submit-thread CPU; src: shader libraries compiled from source on the render path (nvn_helper.h, normal run 0); stl: upload stall breakdown (nvn_be_stall_take)
 __attribute__((weak)) void nvn_be_stall_take(char *out, size_t n) { if (n) out[0] = 0; }   // Upload stall breakdown for the long-frame line; strong definition in the Metal backend (nvn_mtl.m), none on Android: empty
 static lf_rec g_lf[LFN];
 __attribute__((weak)) void dm_longframe_note(const char *what) { LOG("[longframe] %s", what); }   // Default (graphics unit tests); the strong definition in the host's diag.c adds scene context and writes perf.txt
@@ -5432,6 +5432,15 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     }
     gfx_enter();
     uint64_t t0 = now_ns();
+#if defined(__ANDROID__)
+    // 和整帧同一对上屏入口取差。线程变了就没有可比的 CPU 时钟。
+    static pthread_t lf_prev_thread;
+    static uint64_t lf_prev_cpu;
+    const pthread_t lf_thread = pthread_self();
+    const uint64_t lf_cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    const double lf_thread_ms = lf_prev_cpu && lf_cpu >= lf_prev_cpu && pthread_equal(lf_prev_thread, lf_thread)
+                                ? (lf_cpu - lf_prev_cpu) / 1e6 : -1.0;
+#endif
     int crop[4]; dm_vi_layer_crop(crop); if (!crop[2] || !crop[3]) memcpy(crop, o->crop, sizeof crop);   // 上屏区域 = 系统窗口裁切：游戏最后设的显示层裁切，没设就是窗口自己的
     nvn_wide_present_crop(wide_w(), atomic_exchange(&g_wide_video_frame, 0), crop);   // 宽画布视频帧：按 16:9 原比例居中
     if (aq2) {
@@ -5531,6 +5540,10 @@ presented:
         {   // long-frame log: this frame's items are first recorded into the ring; whether to print is decided 8 frames later, once the GPU time has arrived (see below)
             static uint64_t plns, ppns, pup, prup, pub; uint64_t lns, pns, up, rup, ub; nvn_be_create_ns(&lns, &pns); nvn_be_pkg_stats(&up, &rup); ub = nvn_be_upload_bytes();
             lf_rec *r = &g_lf[f % LFN]; r->f = f; r->fr = fr; r->nv = nv; r->t_s = (now_ns() - g_t0_ns) / 1e9; r->pso = (unsigned)(pso_ - ppso); r->lib = (unsigned)(lib_ - plib);
+#if defined(__ANDROID__)
+            r->work_ms = prev_out >= prev_in && prev_out <= t0 ? wk : -1.0;
+            r->thread_ms = lf_thread_ms;
+#endif
             r->src = (unsigned)(src_ - psrc); r->src_ms = (src_ns_ - psrc_ns) / 1e6; psrc = src_; psrc_ns = src_ns_;
             nvn_be_stall_take(r->stl, sizeof r->stl); r->make_ms = ((lns - plns) + (pns - ppns)) / 1e6; r->up = (unsigned)(up - pup); r->rup = (unsigned)(rup - prup); r->up_mb = (ub - pub) / 1048576.0; r->up_ms = up_ms;
             plns = lns; ppns = pns; pup = up; prup = rup; pub = ub;
@@ -5579,6 +5592,10 @@ presented:
                 snprintf(wts, sizeof wts, "; waits in submit: GPU %.1f ms, compile %.1f ms, locks %.1f ms, other threads %.1f ms (condition %.1f, queue %.1f, join %.1f), sleep %.1f ms, other %.1f ms, not split %.1f ms; present side: drawable %.1f ms, acquire %.1f ms, present queue %.1f ms",
                          w[S2A_HLW_GPU], w[S2A_HLW_BUILD], w[S2A_HLW_LOCK], w[S2A_HLW_COND] + w[S2A_HLW_QUEUE] + w[S2A_HLW_JOIN], w[S2A_HLW_COND], w[S2A_HLW_QUEUE], w[S2A_HLW_JOIN],
                          w[S2A_HLW_SLEEP], w[S2A_HLW_OTHER] + w[S2A_HLW_SWAP], rest > 0 ? rest : 0, r->pw_ms[0], r->pw_ms[1], r->pw_ms[2]); }
+#elif defined(__ANDROID__)
+              snprintf(wts, sizeof wts, "; present thread cpu %.1f ms, previous present %.1f ms, outside present %.1f ms, drawable %.1f ms, acquire %.1f ms, present queue %.1f ms",
+                       r->thread_ms, r->work_ms >= 0 ? r->fr - r->work_ms : -1.0, r->work_ms,
+                       r->pw_ms[0], r->pw_ms[1], r->pw_ms[2]);
 #endif
               snprintf(b, sizeof b, "frame %llu (%.2f s) whole frame %.1f ms, submit+present %.1f ms, GPU %.1f ms; new pipelines %u + shader libraries %u, %.1f ms in all; compiled from source on the render path %u (%.1f ms, normal 0); texture uploads %u first + %u re-uploads, %.1f MB / %.1f ms; submit wall %.1f ms cpu %.1f ms; stages %s%s%s",
                        (unsigned long long)r->f, r->t_s, r->fr, r->nv, g, r->pso, r->lib, r->make_ms, r->src, r->src_ms, r->up, r->rup, r->up_mb, r->up_ms, r->sw_ms, r->sc_ms, r->stl[0] ? r->stl : "-", spl, wts);
@@ -5587,6 +5604,10 @@ presented:
         uint64_t g0, g1; if (frame_rec() && nvn_be_gpu_span(f - 8, &g0, &g1)) { trow(f - 8, "@gpu_beg_ms", (g0 - g_t0_ns) / 1e6); trow(f - 8, "@gpu_end_ms", (g1 - g_t0_ns) / 1e6); } }
     // 撑不住就问玩家（runtime/src/qprompt.c）：每帧喂本帧绘制数、在放视频、过场标记（满屏判据结果由宿主侧自己读 mtl_fit_last）
     s2a_qp_frame((uint32_t)(dr - prev_draw), g_vid.on, dm_fps_state && __atomic_load_n((uint32_t *)(dm_fps_state + 4), __ATOMIC_RELAXED), atomic_load(&g_game_itv));
+#if defined(__ANDROID__)
+    lf_prev_thread = lf_thread;
+    lf_prev_cpu = lf_cpu;
+#endif
     prev_in = t0; prev_pass = ps; prev_draw = dr;
     dump_frame();
     if (g_frame % TWIN == 0) tsummary(g_frame);

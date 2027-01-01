@@ -534,6 +534,8 @@ static int fixture_parallel_compile;
 // ---- 首遇并行（--peek-live）夹具：线程安全的编译替身，可挡住（数同时在编几份）、可拒收；记哪条线程编的 ----
 static _Atomic int pk_calls, pk_on_submit, pk_inside, pk_max_inside, pk_block, pk_release, pk_reject;
 static pthread_t pk_submit_thread;
+static _Atomic int pk_wait_peeks;
+void rp_peek_on_shader_build(void) { atomic_fetch_add(&pk_wait_peeks, 1); }
 static int fixture_peek;
 static uint64_t pk_now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u; }
 static int32_t fake_peek_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req, s2a_direct_emit_fn emit, void *sink) {
@@ -4542,7 +4544,9 @@ static int peek_live_test(void) {
     CHECK(rp_shader_peek_fetch(&rp_S, &q, pk_cb, &f) == 0, "peek fetch F queued");
     { const uint64_t t0 = pk_now_ms(); while (atomic_load(&pk_calls) == calls_f && pk_now_ms() - t0 < 2000) usleep(1000); }
     const uint64_t w0 = pk_now_ms();
+    atomic_store(&pk_wait_peeks, 0);
     const int rf = rp_shader_resolve(&q, &p);
+    CHECK(atomic_load(&pk_wait_peeks) == 1, "长等待只能触发一次短推演");
     const uint64_t waited = pk_now_ms() - w0;
     CHECK(rf != 0 && waited >= 300 && waited < 1500, "submit thread gives up F after the 300 ms cap (rc=%d waited=%llu ms)", rf, (unsigned long long)waited);
     CHECK(nvn_unimpl_count("shader", "nvk_inflight_wait_cap") == 1, "the cap is accounted by name (count=%llu)", (unsigned long long)nvn_unimpl_count("shader", "nvk_inflight_wait_cap"));

@@ -21,6 +21,12 @@ static uint64_t g_tex_stg_high = 32ull << 20;   // 空闲池高水位（按 VkMe
 static uint64_t g_tex_stg_idle = 16ull << 20;   // 空闲 5s 后 trim 到的低水位
 static uint64_t g_tex_stg_pre  = 0;             // 会话开启预触字节数（nvk_stg_pretouch）
 static uint64_t g_tex_stg_last_ns;              // 最近一次取/还暂存块的时刻
+// 只让空闲块参与回收。沿用贴图回收的低内存门槛，读数失效或跨会话就回到原低水位。
+static _Atomic uint64_t g_tex_stg_pressure_until;
+static void tex_stg_pressure(int valid, uint64_t avail) {
+    const int low = valid && avail < ((uint64_t)NVN_RECLAIM_LOW_MB << 20);
+    atomic_store_explicit(&g_tex_stg_pressure_until, low ? now_ns() + 6000000000ull : 0, memory_order_relaxed);
+}
 static int g_tex_stg_used;                      // 本局已经取过暂存块：预触块在首次上传前不裁剪
 typedef void (*nvn_vk_dbg_stg_evict_hook_fn)(void *user);
 static _Atomic(nvn_vk_dbg_stg_evict_hook_fn) g_dbg_stg_evict_hook;
@@ -84,6 +90,7 @@ static void tex_stg_open(void) {
     g_tex_stg_bytes = 0;
     g_tex_stg_last_ns = now_ns();
     g_tex_stg_used = 0;
+    tex_stg_pressure(0, 0);
     pthread_mutex_unlock(&g_seg_mu);
 }
 
@@ -128,10 +135,15 @@ static void tex_stg_evict_one_locked(struct nvn_gpu_buf_s **out) {
 }
 static void tex_stg_trim_locked(void) {
     if (!g_tex_stg_used) return;   // 预触是给首次贴图爆传的：第一次取块之前不裁，否则 5s 空闲就把预触块放掉了
-    if (g_seg_closed || g_tex_stg_bytes <= g_tex_stg_idle || !g_tex_stg_last_ns) return;
-    if (now_ns() - g_tex_stg_last_ns < 5000000000ull) return;
+    if (g_seg_closed || !g_tex_stg_bytes || !g_tex_stg_last_ns) return;
+    const uint64_t until = atomic_load_explicit(&g_tex_stg_pressure_until, memory_order_relaxed);
+    if (!until && g_tex_stg_bytes <= g_tex_stg_idle) return;
+    const uint64_t now = now_ns();
+    const int low = now < until;
+    const uint64_t target = low && g_tex_stg_idle > TEX_STG_MAX ? TEX_STG_MAX : g_tex_stg_idle;
+    if (g_tex_stg_bytes <= target || now - g_tex_stg_last_ns < (low ? 2000000000ull : 5000000000ull)) return;
     struct nvn_gpu_buf_s *evict[TEX_STG_SLOTS]; uint32_t nevict = 0;
-    while (g_tex_nstg > 0 && g_tex_stg_bytes > g_tex_stg_idle && nevict < TEX_STG_SLOTS) tex_stg_evict_one_locked(&evict[nevict++]);
+    while (g_tex_nstg > 0 && g_tex_stg_bytes > target && nevict < TEX_STG_SLOTS) tex_stg_evict_one_locked(&evict[nevict++]);
     if (!nevict) return;
     pthread_mutex_unlock(&g_seg_mu);
     uint64_t freed = 0;
@@ -148,7 +160,7 @@ static void tex_stg_trim_locked(void) {
     if (freed) {
         char m[160];
         snprintf(m, sizeof m, "暂存空闲裁剪：释放 %u 块 %llu MB（高水位 %llu MB / 低水位 %llu MB）",
-                 nevict, (unsigned long long)(freed >> 20), (unsigned long long)(g_tex_stg_high >> 20), (unsigned long long)(g_tex_stg_idle >> 20));
+                 nevict, (unsigned long long)(freed >> 20), (unsigned long long)(g_tex_stg_high >> 20), (unsigned long long)(target >> 20));
         nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", m);
     }
     pthread_mutex_lock(&g_seg_mu);
@@ -231,6 +243,9 @@ void nvn_vk_dbg_stg_cap(uint64_t high, uint64_t idle) {
     if (high) g_tex_stg_high = high;
     if (idle) g_tex_stg_idle = idle;
 }
+#ifdef S2A_TEST_STG_PRESSURE
+void nvn_vk_dbg_stg_pressure(uint64_t avail) { tex_stg_pressure(1, avail); }
+#endif
 void nvn_vk_dbg_stg_trim(void) {
     pthread_mutex_lock(&g_seg_mu);
     g_tex_stg_last_ns = now_ns() - 6000000000ull;

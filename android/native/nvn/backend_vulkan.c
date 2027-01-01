@@ -246,7 +246,7 @@ static struct {
 static uint64_t g_deswizzle_count, g_deswizzle_bytes, g_deswizzle_fallbacks;
 static uint64_t g_deswizzle_reasons[5];
 static uint64_t g_desw_stat[8];   // 0=cpu_fast 1=gpu_batch_slices 2=gpu_batch_flushes 3=gpu_batch_reuses
-enum { DESW_BATCH_MAX = 64, DESW_BATCH_BYTES = 16u << 20, DESW_CPU_STACK_MAX = 16384 };
+enum { DESW_BATCH_MAX = 64, DESW_BATCH_BYTES = 16u << 20 };
 struct desw_scratch { struct nvn_gpu_buf_s *buf; struct desw_scratch *next; };
 struct xfb_redir { struct nvn_gpu_buf_s *buf; struct xfb_redir *next; };   // 变换反馈捕获改绑暂存（#3545，见 xfb_resume）
 struct xfb_xfer { VkBuffer from, to; uint64_t from_off, to_off, size; };   // 一笔通道外补做的缓冲拷贝（见 xfb_flush_outside）
@@ -652,7 +652,7 @@ static inline uint32_t pool_img_first(const struct nvn_gpu_pool_table_s *t, uint
 struct vk_ref { void *obj; int type; };
 enum { REF_BUF = 1, REF_TEX, REF_VIEW, REF_SAMP, REF_POOL };
 
-struct vk_staging { struct nvn_gpu_buf_s *buf; };
+struct vk_staging { struct nvn_gpu_buf_s *buf; uint64_t used; };
 
 struct pass_rec { VkRenderPass rp; VkFramebuffer fb; };
 // 本段里一张图当前在哪：第一次碰到按 GENERAL（段首约定），之后按本段记的（见「图像布局」）
@@ -2138,6 +2138,7 @@ static void report_ts_q_prewarm(void) {
     }
 }
 static uint64_t tex_stg_round_cap(uint64_t cap);
+static int tex_stg_is_bucket(uint64_t bytes);
 static struct nvn_gpu_buf_s *tex_stg_take(uint64_t bytes);
 static int tex_stg_give(struct nvn_gpu_buf_s *b);
 static void tex_stg_note_miss(void);
@@ -6449,6 +6450,8 @@ static struct nvn_gpu_buf_s *new_staging(struct nvn_gpu_cmd_s *c, uint64_t reque
         c->staging = p;
         c->scap = n;
     }
+    // 当前块的写入水位平时只维护在 arena_used，换块时才保存到旧块。
+    if (c->nstaging) c->staging[c->nstaging - 1].used = c->arena_used;
     c->staging[c->nstaging++].buf = b;
     c->stg_bytes += b->bytes;
     return b;
@@ -6559,6 +6562,22 @@ nvn_gpu_rc nvn_gpu_arena_alloc(nvn_gpu_cmd ch, uint64_t bytes, uint32_t align, n
     if (align & (align - 1)) return fail(err, NVN_GPU_E_ARG, "align 不是 2 的幂：%u", align);
     uint64_t off = (c->arena_used + align - 1) & ~(uint64_t)(align - 1);
     if (!c->arena || off > c->arena_cap || bytes > c->arena_cap - off) {
+        // 混合尺寸爆传时，最近几个 16 MiB 块常剩下足够容纳下一个 mip 的空间。
+        // 只在换块慢路查本段之前的四个块，绝不回卷水位，也不重复挂载或改变当前块。
+        if (g.tex_upload_pool && c->nstaging > 1) {
+            const uint32_t last = c->nstaging - 1;
+            for (uint32_t i = 1; i <= 4 && i <= last; i++) {
+                struct vk_staging *old = &c->staging[last - i];
+                if (!tex_stg_is_bucket(old->buf->bytes)) continue;
+                const uint64_t pos = (old->used + align - 1) & ~(uint64_t)(align - 1);
+                if (pos > old->buf->bytes || bytes > old->buf->bytes - pos) continue;
+                old->used = pos + bytes;
+                out->buf = old->buf;
+                out->off = pos;
+                out->cpu = old->buf->mapped + pos;
+                return rc(NVN_GPU_OK);
+            }
+        }
         // 新块从偏移 0 开始，天然满足对齐。多加 align 会让整 256 KiB 的请求跨入 16 MiB 池。
         const uint64_t cap = bytes < VK_ARENA_MIN ? VK_ARENA_MIN : bytes;
         struct nvn_gpu_buf_s *b = new_staging(c, cap);
@@ -16624,6 +16643,11 @@ static VkImageAspectFlags copy_face_aspect(const struct nvn_gpu_tex_s *t) {
 //   COPY_FACE_STENCIL = 只拷模板面，缓冲每纹素 1 字节。
 enum { COPY_FACE_DEFAULT = 0, COPY_FACE_DEPTH_F32 = 1, COPY_FACE_STENCIL = 2 };
 enum { COPY_SRC_GPU = 0, COPY_SRC_DESWIZZLE = 1, COPY_SRC_HOST_UPLOAD = 2, COPY_SRC_DESWIZZLE_BATCH = 3 };
+#include "nvn_tex_reclaim.h"
+#ifdef __ANDROID__
+#include <sys/resource.h>
+#include <malloc.h>
+#endif
 #include "backend_vulkan_tex_pool.inc"
 
 // Step 2D10-B1：标准 256 KiB 暂存池余量预热（补齐至 192 块 = 48 MiB，逐页预触 4 KiB，不污染运行期 stg_pool_* / stg_new_* 读数）。
@@ -19143,9 +19167,23 @@ static void ma_tick(void) {
                      : snprintf(line + at, sizeof line - (size_t)at, " | kgsl 映射 Rss %.1fMiB（%u 段；驱动对象：命令缓冲 / 管线 / 查询，不含显存与描述符池）", (double)kk / 1024.0, nm);
     }
     uint64_t av = 0, tot = 0;
-    if (at > 0 && (size_t)at < sizeof line && nvn_gpu_mem_info(&av, &tot))
+    const int have_mem = nvn_gpu_mem_info(&av, &tot);
+    tex_stg_pressure(have_mem, av);
+    if (at > 0 && (size_t)at < sizeof line && have_mem)
         at += snprintf(line + at, sizeof line - (size_t)at, " | avail=%.0fMiB", (double)av / 1048576.0);
     if (at > 0) nvn_plat_log(NVN_PLAT_LOG_INFO, "mem", line);
+#ifdef __ANDROID__
+    // 这条短行也进玩家诊断包。只在显存账线程读进程累计量，不在提交线程查系统文件。
+    struct rusage ru;
+    if (s2a_log_text && getrusage(RUSAGE_SELF, &ru) == 0) {
+        const struct mallinfo heap = mallinfo();
+        char stats[384];
+        snprintf(stats, sizeof stats, "[perf-mem] avail=%.1f MiB native=%.1f MiB vk=%.1f MiB rssPeak=%ld KiB minor=%ld major=%ld voluntary=%ld involuntary=%ld",
+                 have_mem ? (double)av / 1048576.0 : -1.0, (double)heap.uordblks / 1048576.0,
+                 ma_ok ? (double)acct / 1048576.0 : -1.0, ru.ru_maxrss, ru.ru_minflt, ru.ru_majflt, ru.ru_nvcsw, ru.ru_nivcsw);
+        s2a_log_text(stats);
+    }
+#endif
     ma_tick_rates(now);
     // 回放核心的视图缓存现存量（pool 三项判据在这行）：原先只在持有者普查后、回放走到安全点才报，黑段和恢复期一行不出（真机 12-16 trMx2 到死没出）。跟 tick 同一节奏
     //   定时线程不等核心锁：回放持锁（长帧）时这一拍明写「核心锁忙」，tick 行照常出

@@ -759,7 +759,7 @@ static void fu_wait_done(uint64_t t0, int waited) {
 static int await_inflight(const uint8_t identity[32], struct entry **out) {
     *out = NULL;
     uint64_t t0 = mono_ms();
-    int warned = 0, waited = 0;
+    int warned = 0, waited = 0, peeked = 0;
     const uint32_t cap = fu_wait_cap_ms();
     pthread_mutex_lock(&g_progs_mu);
     for (;;) {
@@ -783,6 +783,15 @@ static int await_inflight(const uint8_t identity[32], struct entry **out) {
             snprintf(b, sizeof b, "同一程序在途等满 %u 毫秒（卡死阀 debug.s2a.fu_unsafe_ms）：这一笔取不到，在途那条照旧做完发布", (unsigned)cap);
             if (nvn_unimpl("shader", "nvk_inflight_wait_cap", NULL) == 1) nvn_plat_log(NVN_PLAT_LOG_RED, "shader", b);
             return -2;
+        }
+        // 同一程序仍在后台创建时，等过一轮再尝试一次短推演。推演也会查程序表，
+        // 必须先放锁，回来从头查发布和停止条件，不能错过中途到达的通知。
+        if (!peeked && !t_cs_refl && rp_peek_on_shader_build && mono_ms() - t0 >= 20) {
+            peeked = 1;
+            pthread_mutex_unlock(&g_progs_mu);
+            rp_peek_on_shader_build();
+            pthread_mutex_lock(&g_progs_mu);
+            continue;
         }
         if (!warned && mono_ms() - t0 >= 2000) {
             warned = 1;

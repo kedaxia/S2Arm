@@ -5,7 +5,7 @@ name: S2Arm replay performance APK
 
 on:
   push:
-    branches: [android/replay-stutter-ac34153]
+    branches: [android/replay-perf2]
     paths:
       - 'graphics/**'
       - 'android/**'

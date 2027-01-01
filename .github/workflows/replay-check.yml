@@ -4,7 +4,7 @@
 name: S2Arm replay checks
 on:
   push:
-    branches: [android/replay-stutter-ac34153]
+    branches: [android/replay-perf2]
     paths:
       - '.github/workflows/replay-check.yml'
       - 'graphics/nvn/**'
@@ -28,6 +28,7 @@ jobs:
           replay-check:
           >$(CC) -O0 -Iruntime/include $(NVN_REPLAY_TEST_FLAGS) -o $(BUILD)/tests/replay $(NVN_REPLAY_TEST_SRC) -lm
           MAKE
+          timeout 30 "$RUNNER_TEMP/tests/replay" --slow-window
           timeout 30 "$RUNNER_TEMP/tests/replay" --pipe-memo
           timeout 30 "$RUNNER_TEMP/tests/replay" --park-byres
           timeout 120 "$RUNNER_TEMP/tests/replay" docs/直连_Vulkan回放接线表.tsv
@@ -39,3 +40,38 @@ jobs:
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865"
           bash android/tools/nvk_shader_peek_test.sh
+      - name: 验证后台编译中的短推演与超时
+        if: always()
+        run: python3 android/tests/nvk_shader_pool_test.py --peek-live
+
+  queue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 录制队列与唤醒负对照
+        run: bash android/tests/run_dq_queue.sh
+
+  vulkan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 安装 Vulkan 参考驱动和校验层
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers vulkan-validationlayers libvulkan-dev
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865"
+      - name: 纹理批量上传、回读、低内存和同步校验
+        run: |
+          headers="$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"
+          mkdir -p build/c883-ndk
+          cp -R "$headers/vulkan" "$headers/vk_video" build/c883-ndk/
+          export S2A_LAVAPIPE_ICD="$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)"
+          export S2A_VK_LAYER_DIR=/usr/share/vulkan/explicit_layer.d
+          export PYTHONPATH="$PWD/tools"
+          bash android/tests/vk/standalone/tex-upload-pool.sh

@@ -448,12 +448,22 @@ static void vk_dq_drain(void) {
     const int hl_on = dq_hitch_on();
     const uint64_t t0 = (st_on || hl_on) ? dq_now_ns() : 0;
     __atomic_fetch_add(&g_dq_drains, 1, __ATOMIC_RELAXED); dq_wake();
-    if (atomic_load_explicit(&g_dq_opt, memory_order_relaxed)) {
+    const int opt = atomic_load_explicit(&g_dq_opt, memory_order_relaxed);
+    if (opt) {
         for (int i = 0; i < 64 && atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w; i++) dq_cpu_pause();
     }
-    // Let the recorder run before paying the condition-wait cost for a short backlog.
-    for (int i = 0; i < 2000 && atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w; ++i)
+    // 录制线程还在推进就保留短积压的让步窗口。连续 64 次没有发布新读位置时转入原有的
+    // 条件等待，避免驱动阻塞或线程被抢占时反复进内核。唤醒后仍须读到目标水位才可提交。
+    uint64_t previous = atomic_load_explicit(&g_dq_rd, memory_order_acquire);
+    for (int i = 1; i <= 2000 && previous < w; i++) {
         sched_yield();
+        const uint64_t rd = atomic_load_explicit(&g_dq_rd, memory_order_acquire);
+        if (rd >= w) goto done;
+        if (opt && (i & 63) == 0) {
+            if (rd == previous) break;
+            previous = rd;
+        }
+    }
     if (atomic_load_explicit(&g_dq_rd, memory_order_acquire) >= w) goto done;
     pthread_mutex_lock(&g_dq_mu); atomic_fetch_add(&g_dq_draining, 1);
     while (atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w) { pthread_cond_signal(&g_dq_cv);

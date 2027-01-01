@@ -10,6 +10,8 @@
 //      verifies reusable staging pool hits (>=6 hits, 0 extra misses) and exact pixel readback
 //   4) Flush boundaries (pass_begin LOAD, blit, cmd_abort with pending batch) + 32 MiB LRU eviction cap
 #include "nvn_backend.h"
+#include "nvn_deswizzle.h"
+extern void nvn_vk_dbg_desw_stat(uint64_t out[8], int reset);
 #include "vk_die.h"
 #include "nvn_plat_vk.h"
 #include "vk_device.h"
@@ -25,6 +27,9 @@
 extern uint64_t nvn_vk_dbg_dq_recs(void);
 extern void nvn_vk_dbg_tex_pool_stat(uint64_t out[8], int reset) __attribute__((weak));
 extern void nvn_vk_dbg_stg_cap(uint64_t high, uint64_t idle) __attribute__((weak));
+#ifdef S2A_TEST_STG_PRESSURE
+extern void nvn_vk_dbg_stg_pressure(uint64_t avail);
+#endif
 extern void nvn_vk_dbg_stg_trim(void) __attribute__((weak));
 extern void nvn_vk_dbg_set_stg_evict_hook(void (*fn)(void *), void *user) __attribute__((weak));
 extern uint64_t nvn_vk_dbg_stg_bytes(void) __attribute__((weak));
@@ -145,6 +150,26 @@ static void check_bucket_pressure(void) {
     allocation_limit = 0;
     nvn_gpu_cmd_abort(cmd);
     printf("bucket pressure rejects=%u failures=%u\n", rejected_buffers, g_failures);
+}
+
+// 两块各剩 6 MiB（扣掉对齐）和 4 MiB，后续 mip 交替填满两块，再要一字节必须换块。
+static void check_staging_tails(void) {
+    enum { M = 1 << 20 };
+    nvn_gpu_cmd cmd = NULL;
+    nvn_gpu_slice sl[6] = {0};
+    const uint64_t sizes[] = {10 * M + 1, 12 * M, 5 * M, 4 * M, M - 256, 1};
+    GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+    for (int i = 0; i < 6; i++) {
+        GPU(nvn_gpu_arena_alloc(cmd, sizes[i], 256, &sl[i], &err));
+        if (!sl[i].buf) { nvn_gpu_cmd_abort(cmd); return; }
+        CHECK(sl[i].off % 256 == 0 && sl[i].off + sizes[i] <= 16 * M, "第 %d 片越界或未对齐", i);
+        for (int j = 0; j < i; j++)
+            CHECK(sl[i].buf != sl[j].buf || sl[i].off >= sl[j].off + sizes[j], "第 %d 片与 %d 重叠", i, j);
+    }
+    CHECK(sl[2].buf == sl[0].buf && sl[2].off == 10 * M + 256 && sl[3].buf == sl[1].buf &&
+          sl[4].buf == sl[0].buf && sl[4].off == 15 * M + 256, "前五片应只占两个暂存块");
+    CHECK(sl[5].buf != sl[0].buf && sl[5].buf != sl[1].buf, "已满的暂存块不能再写");
+    nvn_gpu_cmd_abort(cmd);
 }
 
 struct abort_close_barrier {
@@ -335,6 +360,7 @@ int main(int argc, char **argv) {
     }
     if (pressure) {
         check_bucket_pressure();
+        check_staging_tails();
         GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
         s2a_vk_device_destroy(&dev, 1);
         return g_failures ? 1 : 0;
@@ -407,6 +433,31 @@ int main(int argc, char **argv) {
                   (unsigned long long)st1[0], (unsigned long long)st1[1], (unsigned long long)st1[2],
                   (unsigned long long)st1[3]);
         }
+    }
+
+    // 16 KiB 临界小片，非零层、非零 mip，验证暂存偏移和逐像素结果。
+    if (g_tp_flag != 0) {
+        nvn_texlayout layout;
+        nvn_tex_layout(&arr_td.d, &layout);
+        uint8_t *raw = calloc(1, layout.size);
+        REQUIRE(raw);
+        for (unsigned i = 0; i < 64 * 64; i++) mip_buf[i] = 0xff000000u + i * 37;
+        REQUIRE(!nvn_swizzle(&arr_td.d, 1, 3, mip_buf, 64 * 4, raw));
+        uint64_t stats[8];
+        nvn_vk_dbg_desw_stat(stats, 1);
+        nvn_gpu_cmd cmd = NULL;
+        nvn_gpu_slice pad = {0};
+        GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+        GPU(nvn_gpu_arena_alloc(cmd, 13, 4, &pad, &err));
+        GPU(nvn_gpu_tex_upload_blocklinear(cmd, arr_tex, 1, 3, &layout, raw, layout.size));
+        submit_and_wait(cmd);
+        nvn_vk_dbg_desw_stat(stats, 0);
+        CHECK(stats[0] == 1, "小片应直接解排一次");
+        GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+        nvn_gpu_copy_tex_buf(cmd, arr_tex, 1, 3, NULL, rb1, 0, 64 * 4, 64 * 64 * 4);
+        submit_and_wait(cmd);
+        CHECK(!memcmp(mip_buf, nvn_gpu_buf_cpu(rb1), 64 * 64 * 4), "小片解排像素不符");
+        free(raw);
     }
 
     // ---- Case 2: Overlapping sub-rect uploads across 2 vkCmdCopyBufferToImage calls (SyncVal WAW target) ----
@@ -577,7 +628,17 @@ int main(int argc, char **argv) {
           submit_and_wait(cmd); }
         { nvn_gpu_cmd sc = NULL; GPU(nvn_gpu_cmd_begin(NULL, &sc, &err)); submit_and_wait(sc); }
         const uint64_t before = nvn_vk_dbg_stg_bytes();
+#ifdef S2A_TEST_STG_PRESSURE
+        nvn_vk_dbg_stg_pressure(1536ull << 20);
         nvn_vk_dbg_stg_trim();
+        CHECK(nvn_vk_dbg_stg_bytes() == (32ull << 20), "正常余量应保留两个空闲块");
+        nvn_vk_dbg_stg_pressure(1024ull << 20);
+        nvn_vk_dbg_stg_trim();
+        CHECK(nvn_vk_dbg_stg_bytes() == (16ull << 20), "低余量只保留一个空闲块");
+        nvn_vk_dbg_stg_pressure(4096ull << 20);
+#else
+        nvn_vk_dbg_stg_trim();
+#endif
         const uint64_t after = nvn_vk_dbg_stg_bytes();
         CHECK(before >= (48ull << 20) && after <= (32ull << 20), "c6 trim before=%llu after=%llu want 48->32 MiB",
               (unsigned long long)before, (unsigned long long)after);
