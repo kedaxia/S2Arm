@@ -4,7 +4,7 @@
 name: S2Arm replay checks
 on:
   push:
-    branches: [android/replay-perf2]
+    branches: [android/replay-perf3]
     paths:
       - '.github/workflows/replay-check.yml'
       - 'graphics/nvn/**'
@@ -75,3 +75,25 @@ jobs:
           export S2A_VK_LAYER_DIR=/usr/share/vulkan/explicit_layer.d
           export PYTHONPATH="$PWD/tools"
           bash android/tests/vk/standalone/tex-upload-pool.sh
+
+  power:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: GPU 提频、收益复核、热保护与电池读数
+        run: |
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror -Iandroid/native \
+            android/tests/gpu_turbo_policy_test.c -o "$RUNNER_TEMP/policy"
+          "$RUNNER_TEMP/policy"
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror -Iandroid/native -pthread \
+            -DS2A_GPU_TURBO_TEST -DS2A_PRESENT_FPS_TEST android/tests/gpu_turbo_test.c \
+            android/native/{gpu_turbo,system_tuning,present_fps}.c -o "$RUNNER_TEMP/turbo"
+          timeout 60 "$RUNNER_TEMP/turbo"
+      - name: 安卓电池和热状态采样
+        if: always()
+        run: |
+          bash android/tools/system_power_test.sh
+          bash android/tools/power_state_test.sh

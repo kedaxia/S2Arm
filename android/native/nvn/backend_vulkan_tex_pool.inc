@@ -169,7 +169,7 @@ void tex_stg_tick(void) {
     static uint64_t next;   // 多线程只用来降频，竞争无害；原子读写免 TSan 报数据竞争
     const uint64_t now = now_ns();
     if (now < __atomic_load_n(&next, __ATOMIC_RELAXED)) return;
-    __atomic_store_n(&next, now + 1000000000ull, __ATOMIC_RELAXED);   // 每秒最多看一次；真正 trim 仍要 5s 空闲
+    __atomic_store_n(&next, now + 1000000000ull, __ATOMIC_RELAXED);   // 每秒最多看一次；正常空闲 5s，低余量 2s
     pthread_mutex_lock(&g_seg_mu);
     tex_stg_trim_locked();
     pthread_mutex_unlock(&g_seg_mu);
@@ -180,7 +180,11 @@ static int tex_stg_give(struct nvn_gpu_buf_s *b) {
     uint32_t nevict = 0;
     int kept = 0;
     pthread_mutex_lock(&g_seg_mu);
-    if (!g_seg_closed && b->bytes <= g_tex_stg_high) {
+    // 连续上传时没有两秒空档，原空闲裁剪一直没有机会。余量低时最多补到四个空闲块。
+    // 不动在用块、首次预触或池中旧块，超出部分走原有退还路径，避免一次集中销毁整池。
+    const uint64_t until = atomic_load_explicit(&g_tex_stg_pressure_until, memory_order_relaxed);
+    const int full = g_tex_stg_used && until && now_ns() < until && g_tex_stg_bytes >= 4ull * TEX_STG_MAX;
+    if (!full && !g_seg_closed && b->bytes <= g_tex_stg_high) {
         while (g_tex_nstg > 0 && (g_tex_nstg >= TEX_STG_SLOTS || g_tex_stg_bytes + b->bytes > g_tex_stg_high)) {
             struct nvn_gpu_buf_s *old = NULL; tex_stg_evict_one_locked(&old); if (old) evict[nevict++] = old;
         }

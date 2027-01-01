@@ -28,6 +28,9 @@ static _Atomic(const char *) prop_gpu, prop_cpu;
 static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
 static char log_buf[65536];
 
+static _Atomic int thermal = -1, save;
+int dm_thermal_now(void) { return atomic_load(&thermal); }
+int dm_low_power_now(void) { return atomic_load(&save); }
 int s2a_idle_is_active(void) { return 0; }   // 替身：产物里由 idle_pace.c 提供（core-link/LinkSources.cmake 同链）
 // 同链的 present_fps.c（生命周期变化时清上屏帧率窗口）：本测不上屏，时钟与日志给空替身（行为由 present_fps_test 测）
 uint64_t s2a_present_fps_test_now(void) { return 0; }
@@ -196,6 +199,30 @@ static void test_debug_gate(void) {
     s2a_gpu_turbo_stop();
 }
 
+static void test_battery_window(void) {
+    world_reset(); start_game();
+    CHECK(WAIT_UNTIL(s2a_gpu_turbo_test_ticks() >= 1));
+    run_fps(20, 14);
+    s2a_gpu_turbo_gpu_time(10 * MS);
+    s2a_gpu_turbo_battery(3, 0, -1000000, 4000, 379, 4.0);
+    run_fps(20, 4);
+    s2a_gpu_turbo_gpu_time(16 * MS);
+    s2a_gpu_turbo_battery(3, 0, -1500000, 4000, 380, 6.0);
+    run_fps(20, 3);
+    CHECK(log_has("[perf-power] discharge_W=5.000 samples=2 battery_C=38.0 plugged=0 status=3"));
+    CHECK(log_has("gpu_avg_ms=13.00 gpu_samples=2"));
+    run_fps(20, 14);
+    s2a_gpu_turbo_battery(3, 0, -2000000, 4000, 381, 8.0);
+    s2a_gpu_turbo_battery(2, 1, 900000, 4000, 382, 3.6);
+    run_fps(20, 6);
+    CHECK(log_has("discharge_W=NA samples=0 battery_C=38.2 plugged=1"));
+    s2a_gpu_turbo_battery(3, 0, -2000000, 4000, 384, 8.0);
+    run_fps(20, 20);
+    CHECK(log_has("discharge_W=NA samples=0 battery_C=NA plugged=-1"));
+    CHECK(!log_has("discharge_W=8.000"));
+    s2a_gpu_turbo_stop();
+}
+
 static void test_frame_stats(void) {
     world_reset();
     start_game();
@@ -294,6 +321,24 @@ static void test_not_gpu_bound_runtime(void) {
     s2a_gpu_turbo_stop();
 }
 
+static void test_power_limit(void) {
+    world_reset(); atomic_store(&prop_gpu, "auto");
+    start_game(); CHECK(WAIT_UNTIL(s2a_gpu_turbo_test_ticks() >= 1));
+    paced_gpu(5, 18, PERIOD30, 28000000ull);
+    CHECK(atomic_load(&turbo_state) == 1);
+    atomic_store(&thermal, 2); advance(250 * MS);
+    CHECK(!atomic_load(&turbo_state) && log_has("系统高温或省电"));
+    atomic_store(&thermal, 1);
+    paced_gpu(25, 18, PERIOD30, 28000000ull);
+    CHECK(!atomic_load(&turbo_state));
+    paced_gpu(8, 18, PERIOD30, 28000000ull);
+    CHECK(atomic_load(&turbo_state));
+    atomic_store(&save, 1); advance(250 * MS);
+    CHECK(!atomic_load(&turbo_state));
+    atomic_store(&save, 0); atomic_store(&thermal, -1);
+    s2a_gpu_turbo_stop();
+}
+
 int main(void) {
     test_present_period();
     test_gpu_turbo();
@@ -301,8 +346,10 @@ int main(void) {
     test_lifecycle();
     test_debug_gate();
     test_frame_stats();
+    test_battery_window();
     test_freq_denied();
     test_not_gpu_bound_runtime();
+    test_power_limit();
     CHECK(atomic_load(&unexpected_reads) == 0);
     if (failed) { fprintf(stderr, "gpu turbo runtime: %d checks failed\n", failed); return 1; }
     printf("gpu turbo runtime: passed (%d assertions)\n", checks);

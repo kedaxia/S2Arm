@@ -18,6 +18,7 @@ public final class SystemPowerSamplerTest {
         context.battery.putExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_DISCHARGING)
             .putExtra(BatteryManager.EXTRA_PLUGGED, 0)
             .putExtra(BatteryManager.EXTRA_VOLTAGE, 4000);
+        context.battery.putExtra(BatteryManager.EXTRA_TEMPERATURE, 386);
         context.manager.current = -1000000;
         return context;
     }
@@ -103,8 +104,9 @@ public final class SystemPowerSamplerTest {
             ctor2.setAccessible(true);
             ArrayList<Runnable> work = new ArrayList<>(), back = new ArrayList<>(); ArrayList<Double> out2 = new ArrayList<>();
             Class<?> sinkType = Class.forName("org.s2arm.android.SystemPowerSampler$Sink");
+            ArrayList<Object[]> samples = new ArrayList<>();
             Object sink2 = java.lang.reflect.Proxy.newProxyInstance(sinkType.getClassLoader(), new Class<?>[] { sinkType },
-                (proxy, method, a) -> { if (method.getName().equals("battery")) out2.add((Double) a[0]); return null; });
+                (proxy, method, a) -> { if (method.getName().equals("battery")) out2.add((Double) a[0]); if (method.getName().equals("sample")) samples.add(a); return null; });
             Context c2 = discharging(); Handler h2 = new Handler();
             Object s2 = ctor2.newInstance(c2, h2, (java.util.concurrent.Executor) work::add, (java.util.concurrent.Executor) back::add, sink2);
             SystemClock.now = 100000;
@@ -124,6 +126,10 @@ public final class SystemPowerSamplerTest {
             stop.invoke(s2);
             work.remove(0).run(); back.remove(0).run();
             check(out2.size() == 2, "a read handed out before stop is dropped when it returns");
+            check(samples.size() == 2 && Double.isNaN((Double) samples.get(0)[5]) &&
+                (Integer) samples.get(1)[1] == 0 && (Long) samples.get(1)[2] == -1000000L &&
+                (Integer) samples.get(1)[3] == 4000 && (Integer) samples.get(1)[4] == 386 &&
+                (Double) samples.get(1)[5] == 4.0, "同拍放电、温度及停表后的迟到读数隔离");
         }
         if (failures != 0) throw new AssertionError(failures + " sampler checks failed");
         System.out.println("BatteryManager settle / sign / plug transitions / stop / resume / readout switch passed");

@@ -263,6 +263,9 @@ public class MainActivity extends Activity
                 java.util.concurrent.Executors.newSingleThreadExecutor(r -> { Thread t = new Thread(r, "s2a-power-read"); t.setDaemon(true); return t; }),
                 getMainExecutor(), new SystemPowerSampler.Sink() {
                 private String lastBattery = "", lastRails = "";
+                @Override public void sample(int status, int plugged, long ua, int mv, int deciC, double watts) {
+                    if (runtimeLoaded) NativeBridge.reportBatterySample(status, plugged, ua, mv, deciC, watts);
+                }
                 @Override public void battery(double watts) {
                     String text = Double.isNaN(watts)
                         ? "unavailable" : String.format(java.util.Locale.ROOT, "%.3f", watts);

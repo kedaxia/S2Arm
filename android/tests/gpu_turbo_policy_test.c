@@ -566,6 +566,30 @@ static void test_not_gpu_bound(void) {
     CHECK(sim_run_gpu(&s, 20.0, 15 * MS, 4 * 10) == 1);
 }
 
+static void test_power_recheck(void) {
+    struct sim s;
+    sim_init(&s, S2A_TURBO_AUTO, PERIOD30);
+    CHECK(sim_run_gpu(&s, 20, 28 * MS, 13));
+    // 持续有收益时不能仅因锁频后 GPU 时间下降就松开。
+    CHECK(sim_run_gpu(&s, 25, 14 * MS, 4 * 31));
+    CHECK(s.st.bench == S2A_TURBO_BENCH_DONE);
+    CHECK(sim_run_gpu(&s, 20, 14 * MS, 4 * 4));
+    CHECK(!sim_run_gpu(&s, 20, 14 * MS, 4) && s.st.why == S2A_TURBO_WHY_NOT_GPU);
+    // 放开后 GPU 耗时反弹，旧逻辑会在三秒后重新锁上。短时切档也不能洗掉冷却期。
+    CHECK(!sim_run_gpu(&s, 20, 28 * MS, 4 * 6));
+    s.in.period_ns = 16666667;
+    CHECK(!sim_tick_gpu(&s, 20, 28 * MS));
+    s.in.period_ns = PERIOD30;
+    CHECK(!sim_run_gpu(&s, 20, 28 * MS, 4 * 22));
+    CHECK(sim_run_gpu(&s, 20, 28 * MS, 4 * 4));
+
+    sim_init(&s, S2A_TURBO_AUTO, PERIOD30);
+    CHECK(sim_run_gpu(&s, 20, 28 * MS, 13));
+    CHECK(sim_run_gpu(&s, 20, 15 * MS, 16));
+    CHECK(sim_run_gpu(&s, 20, 0, 4) && !s.st.not_gpu_run);
+    CHECK(sim_run_gpu(&s, 20, 15 * MS, 16));
+}
+
 int main(void) {
     test_retarget_and_calm();
     test_hist();
@@ -580,6 +604,7 @@ int main(void) {
     test_cap_drop();
     test_no_gain();
     test_not_gpu_bound();
+    test_power_recheck();
     if (failed) { fprintf(stderr, "gpu turbo policy: %d checks failed\n", failed); return 1; }
     printf("gpu turbo policy: passed (%d assertions)\n", checks);
     return 0;

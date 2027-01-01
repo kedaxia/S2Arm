@@ -1572,6 +1572,11 @@ Java_org_s2arm_android_NativeBridge_warmProgress(JNIEnv *env, jclass) {
     if (out) env->SetLongArrayRegion(out, 0, 7, v);
     return out;
 }
+extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_reportBatterySample(JNIEnv *, jclass, jint status, jint plugged,
+                                                       jlong ua, jint mv, jint deci_c, jdouble watts) {
+    s2a_gpu_turbo_battery(status, plugged, ua, mv, deci_c, watts);
+}
 // #48 P8：PowerStateSampler 每秒推一次（变化时），共用层经 dm_thermal_now / dm_low_power_now 读
 extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_setPowerState(JNIEnv *, jclass, jint thermal, jboolean power_save) {

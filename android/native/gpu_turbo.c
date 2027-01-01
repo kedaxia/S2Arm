@@ -4,6 +4,7 @@
 // Adreno GPU 频率控制。独立的低频监控线程采样 KGSL 频率、出图速率和前台状态。
 // 每 250 ms 判定一次，其余时间在条件变量上睡眠。
 #include "gpu_turbo.h"
+#include "power_state.h"
 #include "gpu_turbo_policy.h"
 #include "idle_pace.h"
 #include "present_fps.h"
@@ -109,7 +110,8 @@ static const char *why_text(int why) {
     case S2A_TURBO_WHY_IDLE: return "没在出图";
     case S2A_TURBO_WHY_CAP_DROP: return "系统在压上限";
     case S2A_TURBO_WHY_NO_GAIN: return "没有收益";
-    case S2A_TURBO_WHY_NOT_GPU: return "瓶颈不在 GPU";
+    case S2A_TURBO_WHY_NOT_GPU: return "瓶颈不在 GPU，连续五窗未见持续收益，冷却 30 秒";
+    case S2A_TURBO_WHY_POWER: return "系统高温或省电，解除后冷却 30 秒";
     default: return "-";
     }
 }
@@ -150,6 +152,50 @@ static void bucket_label(int b, char *out, size_t n) {
     if (b < 0) snprintf(out, n, "-");
     else if (b >= S2A_TURBO_NBUCKET - 1) snprintf(out, n, ">%u", s2a_turbo_bucket_limit_ms(S2A_TURBO_NBUCKET - 2));
     else snprintf(out, n, "≤%u", s2a_turbo_bucket_limit_ms(b));
+}
+
+// 和帧间隔共用 5 秒采样周期。只在锁里拷贝计数，格式化与写日志都在监控线程。
+struct battery_window {
+    int status, plugged, mv, deci_c;
+    int64_t ua;
+    double sum;
+    unsigned count;
+    uint64_t at;
+};
+static struct battery_window battery;
+void s2a_gpu_turbo_battery(int status, int plugged, int64_t ua, int mv, int deci_c, double watts) {
+    const uint64_t now = now_ns();
+    pthread_mutex_lock(&mu);
+    if (atomic_load(&g_fg) && !atomic_load(&g_stop)) {
+        battery.status = status; battery.plugged = plugged; battery.ua = ua;
+        battery.mv = mv; battery.deci_c = deci_c; battery.at = now;
+        // 外接电源、拔电稳定期、无效采样不和有效放电混算。
+        if (!plugged && status == 3 && watts > 0 && watts <= 300) {
+            battery.sum += watts; battery.count++;
+        } else { battery.sum = 0; battery.count = 0; }
+    }
+    pthread_mutex_unlock(&mu);
+}
+
+static void power_window(uint64_t now, uint64_t gpu_work, uint64_t gpu_samples, int emit) {
+    pthread_mutex_lock(&mu);
+    struct battery_window b = battery;
+    battery = (struct battery_window){0};
+    pthread_mutex_unlock(&mu);
+    if (!emit) return;
+    char msg[384], watts[32] = "NA", temp[32] = "NA", current[32] = "NA", voltage[32] = "NA", gpu[32] = "NA";
+    const int fresh = b.at && now >= b.at && now - b.at <= 3000000000ull;
+    if (fresh) {
+        if (b.count) snprintf(watts, sizeof watts, "%.3f", b.sum / b.count);
+        if (b.deci_c != INT32_MIN) snprintf(temp, sizeof temp, "%.1f", b.deci_c / 10.0);
+        if (b.ua != INT64_MIN) snprintf(current, sizeof current, "%lld", (long long)b.ua);
+        if (b.mv > 0) snprintf(voltage, sizeof voltage, "%d", b.mv);
+    }
+    if (gpu_samples) snprintf(gpu, sizeof gpu, "%.2f", (double)gpu_work / gpu_samples / 1e6);
+    snprintf(msg, sizeof msg, "[perf-power] discharge_W=%s samples=%u battery_C=%s plugged=%d status=%d current_uA=%s voltage_mV=%s thermal_level=%d save=%d gpu_avg_ms=%s gpu_samples=%llu",
+             watts, fresh ? b.count : 0, temp, fresh ? b.plugged : -1, fresh ? b.status : -1,
+             current, voltage, dm_thermal_now(), dm_low_power_now(), gpu, (unsigned long long)gpu_samples);
+    turbo_log(msg);
 }
 
 // 一个 5 秒读数窗口的汇总
@@ -256,6 +302,7 @@ static void *gpu_turbo_main(void *arg) {
     struct gq_src gq = {0};
     int active = 0, unavailable = 0, kick = atomic_load(&g_kick);
     uint64_t next_tick = 0, next_stat = 0, stat_ns = 0;
+    uint64_t stat_gw = 0, stat_gn = 0;
     uint64_t stat_proc = 0, stat_thread = 0, stat_fw = 0, stat_ft = 0;
     while (!atomic_load(&g_stop)) {
         uint64_t now = now_ns();
@@ -270,6 +317,7 @@ static void *gpu_turbo_main(void *arg) {
                 .frames = p.frames, .changes = p.changes,
                 .period_ns = p.period_ns,
                 .mode = unavailable ? S2A_TURBO_OFF : read_gpu_mode(),
+                .power_limited = dm_thermal_now() >= 2 || dm_low_power_now(),
                 .foreground = !idle_now && atomic_load(&g_fg), .surface = atomic_load(&g_surface), .stopped = atomic_load(&g_stop),
                 .fq_work = gq.work, .fq_time = gq.time, .max_khz = gq.max_khz,
                 .gpu_work_ns = atomic_load_explicit(&g_gpu_work_ns, memory_order_relaxed),
@@ -307,13 +355,15 @@ static void *gpu_turbo_main(void *arg) {
                     struct stat_win win = {
                         .span_ns = now - stat_ns, .proc_cpu_ns = proc - stat_proc,
                         .thread_cpu_ns = thread - stat_thread, .hist = hist,
-                        .active = active, .latched = state.latched, .backoff = !active && state.nogain_until_ns > now,
+                        .active = active, .latched = state.latched, .backoff = !active && (state.nogain_until_ns > now || state.cool_until_ns > now),
                         .max_khz = gq.max_khz,
                     };
                     if (gq.time > stat_ft && gq.work >= stat_fw)
                         win.avg_khz = (uint32_t)((gq.work - stat_fw) / (gq.time - stat_ft));
                     log_window(&win);
                 }
+                power_window(now, in.gpu_work_ns - stat_gw, in.gpu_samples - stat_gn, next_stat && total);
+                stat_gw = in.gpu_work_ns; stat_gn = in.gpu_samples;
                 stat_ns = now;
                 next_stat = now + S2A_TURBO_STAT_NS;
                 stat_proc = proc; stat_thread = thread; stat_fw = gq.work; stat_ft = gq.time;
@@ -355,7 +405,10 @@ static void lifecycle_changed_locked(void) {
 
 void s2a_gpu_turbo_set_foreground(int foreground) {
     pthread_mutex_lock(&mu); ensure_cv_locked();
-    if (atomic_exchange(&g_fg, !!foreground) != !!foreground) lifecycle_changed_locked();
+    if (atomic_exchange(&g_fg, !!foreground) != !!foreground) {
+        battery = (struct battery_window){0};
+        lifecycle_changed_locked();
+    }
     pthread_mutex_unlock(&mu);
 }
 void s2a_gpu_turbo_set_surface(int present) {

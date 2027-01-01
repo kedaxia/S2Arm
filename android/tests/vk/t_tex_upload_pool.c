@@ -361,6 +361,20 @@ int main(int argc, char **argv) {
     if (pressure) {
         check_bucket_pressure();
         check_staging_tails();
+#ifdef S2A_TEST_STG_PRESSURE
+        // 低余量时仍允许同一段持有五块，只限制完成后闲置的部分。余量恢复可重新留齐。
+        nvn_vk_dbg_stg_cap(128ull << 20, 32ull << 20);
+        for (int low = 1; low >= 0; low--) {
+            nvn_gpu_cmd cmd = NULL;
+            nvn_gpu_slice sl = {0};
+            nvn_vk_dbg_stg_pressure((low ? 850ull : 3072ull) << 20);
+            GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+            for (int j = 0; j < 5; j++) GPU(nvn_gpu_arena_alloc(cmd, 16ull << 20, 4, &sl, &err));
+            CHECK(nvn_gpu_cmd_staging_bytes(cmd) == (80ull << 20), "在用块必须保留");
+            nvn_gpu_cmd_abort(cmd);
+            CHECK(nvn_vk_dbg_stg_bytes() == ((low ? 64ull : 80ull) << 20), "闲置暂存未按压力收缩或恢复");
+        }
+#endif
         GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
         s2a_vk_device_destroy(&dev, 1);
         return g_failures ? 1 : 0;

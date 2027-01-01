@@ -62,7 +62,7 @@ int nvn_plat_flag(const char *name, int dflt) {
         return e ? atoi(e) : dflt;
     }
     if (!strcmp(name, "nvk_dq")) return atomic_load(&g_flag_dq);
-    if (!strcmp(name, "nvk_dq_spin")) return atomic_load(&g_flag_spin);
+    if (!strcmp(name, "nvk_dq_spin")) { int spin = atomic_load(&g_flag_spin); return spin < 0 ? dflt : spin; }
     if (!strcmp(name, "nvk_dq_poll_us")) return atomic_load(&g_flag_poll);
     if (!strcmp(name, "nvk_dq_wake_kb")) {
         const int value = atomic_load(&g_flag_wake_kb);
@@ -329,7 +329,7 @@ static void set_dq(int on) {
 static void set_wait(int spin, int poll_us, int wake_kb) {
     atomic_store(&g_flag_spin, spin); atomic_store(&g_flag_poll, poll_us); atomic_store(&g_flag_wake_kb, wake_kb);
     for (int i = 0; i < 64; i++) vkQueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE);
-    CHECK(atomic_load(&g_dq_spin) == spin && atomic_load(&g_dq_poll_us) == poll_us && (long)(atomic_load(&g_dq_wake_bytes) >> 10) == wake_kb,
+    CHECK(atomic_load(&g_dq_spin) == (spin < 0 ? 48 : spin) && atomic_load(&g_dq_poll_us) == poll_us && (long)(atomic_load(&g_dq_wake_bytes) >> 10) == wake_kb,
           "等活开关没切过去：期望 spin=%d poll_us=%d wake_kb=%d", spin, poll_us, wake_kb);
 }
 static void reset_sinks(void) { vkDeviceWaitIdle(NULL); memset(g_hash, 0, sizeof g_hash); memset(g_cnt, 0, sizeof g_cnt); for (int i = 0; i < MAXCB; i++) atomic_store(&g_executed[i], 0); }
@@ -470,7 +470,7 @@ static uint64_t trickle_cpu_ns(int ms) {   // 稀疏的单生产者（每约 20 
 }
 static void *drainer_main(void *arg) { const uint64_t t0 = now_ns(); vkDeviceWaitIdle(NULL); *(uint64_t *)arg = now_ns() - t0; return NULL; }   // 清空一次，量它等了多久
 static void run_idle_window(void) {
-    const int budgets[] = {200, 7, 0};
+    const int budgets[] = {-1, 200, 7, 0};   // -1 走产品缺省
     CHECK(atomic_load(&g_dq_opt) == 1, "C9: optimized recorder enabled");
     for (unsigned i = 0; i < sizeof budgets / sizeof budgets[0]; ++i) {
         set_wait(budgets[i], 0, 0);
@@ -479,7 +479,7 @@ static void run_idle_window(void) {
         uint64_t start = now_ns();
         while (atomic_load(&observed_yields) < 0 && now_ns() - start < 2000000000ull) usleep(100);
         int seen = atomic_load(&observed_yields);
-        CHECK(seen == budgets[i], "C9: recorder before cond_wait spin=%d sched_yield=%d", budgets[i], seen);
+        CHECK(seen == (budgets[i] < 0 ? 48 : budgets[i]), "C9: recorder before cond_wait spin=%d sched_yield=%d", budgets[i], seen);
         printf("C9 recorder before cond_wait spin=%d sched_yield=%d\n", budgets[i], seen);
     }
     set_wait(200, 0, 0);
