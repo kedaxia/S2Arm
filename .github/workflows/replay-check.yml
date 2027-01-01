@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2027 S2Arm contributors
+# 仅在测试分支复查回放和着色器路径，独立于签名任务。
+name: S2Arm replay checks
+on:
+  push:
+    branches: [android/replay-stutter-ac34153]
+    paths:
+      - '.github/workflows/replay-check.yml'
+      - 'graphics/nvn/**'
+      - 'android/**'
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: NVN replay and texture tests
+        run: |
+          make -f runtime/tests/mk/nvn_tex_core.mk BUILD="$RUNNER_TEMP" native-test-nvn_tex_core
+          make -f runtime/tests/mk/nvn_replay.mk -f - BUILD="$RUNNER_TEMP" replay-check <<'MAKE'
+          .RECIPEPREFIX := >
+          replay-check:
+          >$(CC) -O0 -Iruntime/include $(NVN_REPLAY_TEST_FLAGS) -o $(BUILD)/tests/replay $(NVN_REPLAY_TEST_SRC) -lm
+          MAKE
+          timeout 30 "$RUNNER_TEMP/tests/replay" --pipe-memo
+          timeout 30 "$RUNNER_TEMP/tests/replay" --park-byres
+          timeout 120 "$RUNNER_TEMP/tests/replay" docs/直连_Vulkan回放接线表.tsv
+      - name: Android pipeline lookahead and ASan
+        if: always()
+        run: bash android/tools/nvk_pipe_async_draw_test.sh
+      - name: Android shader lookahead isolation
+        if: always()
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865"
+          bash android/tools/nvk_shader_peek_test.sh
