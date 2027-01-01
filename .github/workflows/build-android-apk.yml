@@ -25,6 +25,15 @@ jobs:
           docker volume create s2arm-android-build-cache
           docker run --rm --user 0:0 -v s2arm-android-build-cache:/cache s2arm-android-build:1 chown -R "$(id -u):$(id -g)" /cache
 
+      - name: Prepare pinned codec sources in build cache
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD,target=/src,readonly" \
+            --mount "type=volume,source=s2arm-android-build-cache,target=/cache" \
+            --env HOME=/cache/home --env S2A_BUILD_CACHE=/cache \
+            --workdir /src/android --entrypoint bash s2arm-android-build:1 \
+            -c 'mkdir -p "$HOME" && bash codecs/build.sh --prepare-sources'
+
       - name: Build universal release APK
         run: |
           python3 android/tools/engine_template.py --out "$RUNNER_TEMP/engine" --without-payload
