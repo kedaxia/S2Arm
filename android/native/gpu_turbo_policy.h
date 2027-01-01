@@ -265,22 +265,6 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
         s2a_turbo_release(st, S2A_TURBO_WHY_IDLE); st->released_ns = st->prev_hold_ns = 0;
         return 0;
     }
-    if (w.gn && w.df && in->period_ns) {        // 自检零：锁频中仍未达目标帧率，且 GPU 耗时既低于目标预算 75% 又低于实际帧时 50% ——松开，不算反复
-        const uint64_t avg_ns = w.gw / w.gn;
-        const uint64_t r = avg_ns > (UINT64_MAX / 1000ull) ? 2000 : avg_ns * 1000ull / in->period_ns;
-        st->gpu_permille = r > 2000 ? 2000 : (int)r;
-        const uint64_t actual_ns = w.dt / w.df;
-        const int not_gpu = late &&
-            st->gpu_permille < S2A_TURBO_GPU_BOUND_PERMILLE &&
-            actual_ns && (avg_ns <= (UINT64_MAX / 1000ull)) &&
-            avg_ns * 1000ull < actual_ns * S2A_TURBO_NOT_GPU_ACTIVE_PERMILLE;
-        if (not_gpu) {
-            if (++st->not_gpu_run >= S2A_TURBO_NOT_GPU_WINDOWS) {
-                s2a_turbo_release(st, S2A_TURBO_WHY_NOT_GPU); st->released_ns = st->prev_hold_ns = 0;
-                return 0;
-            }
-        } else st->not_gpu_run = 0;
-    }
     if (s2a_turbo_cap_dropped(st, in)) {        // 自检一：系统在压上限，多烧的核换来了降档——松开，本局不再出手
         if (++st->drop_run >= S2A_TURBO_CAP_DROP_WINDOWS) {
             st->cap_from = st->base_cap; st->cap_to = in->max_khz;
