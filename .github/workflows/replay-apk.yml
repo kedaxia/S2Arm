@@ -77,6 +77,16 @@ jobs:
             echo "- SHA-256: \`${SHA}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Verify signed APK
+        run: |
+          APK="$RUNNER_TEMP/S2Arm-Android.apk"
+          sha256sum "$APK"
+          unzip -tq "$APK"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$APK,target=/app.apk,readonly" \
+            --entrypoint /opt/android-sdk/build-tools/36.0.0/apksigner \
+            s2arm-android-build:1 verify --verbose --print-certs /app.apk
+
       - name: Upload S2Arm-Android.apk
         uses: actions/upload-artifact@v4
         with:

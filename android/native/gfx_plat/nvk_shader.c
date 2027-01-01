@@ -506,6 +506,7 @@ static int peek_subs_detach_all_locked(struct peek_sub *out, int cap) {
 }
 static void peek_subs_dispatch(const struct peek_sub *subs, int n, int ok, uint64_t cur_epoch);
 void rp_peek_on_shader_miss(void) __attribute__((weak));   // rp_peek.inc：前台现编前提前触发推演；隔离宿主用例不链它
+void rp_peek_on_shader_build(void) __attribute__((weak));  // 前台从库件创建设备对象前的短推演
 void rp_lf_prog_add(uint64_t ns) __attribute__((weak));   // rp_draw.c 长帧拆账「取程序」：慢路墙钟纳秒；隔离宿主用例不链它
 
 static void inflight_abort(const uint8_t identity[32]) {
@@ -3733,8 +3734,11 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
         lib_state, &draw, draw.attr_types, s->f.color_writes, &s->pc, &bytes, &len, s->tex_pool_n, s->samp_pool_n, prep.snap ? &prep : NULL, s->f.tex, s->f.ntex)) {
         lp_diag_add(LP_FG_HIT);
         struct entry *le = prep.entry;
-        if (!le) le = build_graphics(bytes, len, s->views, s->stages, s->identity, LP_BUILD_FG,
-                                    prep.revision ? &prep.options : NULL);
+        if (!le) {
+            if (mode == WR_FG && rp_peek_on_shader_build) rp_peek_on_shader_build();
+            le = build_graphics(bytes, len, s->views, s->stages, s->identity, LP_BUILD_FG,
+                                prep.revision ? &prep.options : NULL);
+        }
         if (le) {
             le->prog.z_raw = !lp_state_zremap(lib_state); le->prog.lib_sourced = 1;
             le->draw = draw;
@@ -3759,6 +3763,8 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
         if (!transient_fail) libpack_mark_bad(s->identity, NULL);
     }
     if (!bytes && mode == WR_BG_LIB) return NULL;   // 推演取库（peek_fetch_one）：只取库，不现编
+    // 离线库或磁盘缓存只提供字节，仍要走下面的 build。后台工作线程不能读回放游标。
+    if (bytes && mode == WR_FG && rp_peek_on_shader_build) rp_peek_on_shader_build();
     if (!bytes) {
         if (mode == WR_FG && rp_peek_on_shader_miss) rp_peek_on_shader_miss();   // 前台即将现编：先往后推演，让后台并行编后续程序与管线
         if (mode == WR_FG) lp_gate_probe(s);   // 只读读数：被状态闸挡下的程序，库里其实有没有（nvk_gate_probe=1 才探）

@@ -393,22 +393,31 @@ static void pk_run(const uint8_t *at, const uint8_t *const *conts, int depth, co
 }
 // 前台即将进入现编（nvk_shader.c work_run WR_FG / resolve_compute_slow）：在提交线程阻塞现编前立刻往后推演，
 //   让后台取库与管线线程并行吃掉本帧后续程序与管线（首条绘制 / 派发正由本线程现编，跳过不重复交后台）。
-void rp_peek_on_shader_miss(void) {
+static void pk_before_shader(int cached) {
     if (!pk_on() || g_pk_in_peek) return;
     const uint64_t f = rp_frame();
+    // 库件还要创建设备对象。只在未开推演窗口时补一次短推演，避免每个新程序都续开一秒窗口。
+    if (cached && (g_pk_frame == f || g_pk_until)) return;
     pk_frame_roll(f);
-    g_pk_until = rp_fu_now() + PK_WINDOW_NS;
+    if (!cached) g_pk_until = rp_fu_now() + PK_WINDOW_NS;
     if (g_pk_frame == f) {
         if (g_pk.resumable == 1 || (g_pk.resumable == 2 && g_pk.sub_seq == g_pk_subseq)) {
             g_pk_in_peek = 1; g_pkt.resumed++; pk_go(&g_pk, g_pk.resume_p, rp_fu_now(), PK_BUDGET_CLAIM_NS); g_pk_in_peek = 0;
         }
         return;
     }
-    g_pk_frame = f;
     const uint8_t *at = NULL; const uint8_t *const *conts = NULL; const uint64_t *rest = NULL; int nrest = 0;
     const int depth = rp_exec_cursor(&at, &conts, &rest, &nrest);
-    if (at) { g_pk_in_peek = 1; pk_run_ex(at, conts, depth, rest, nrest, PK_BUDGET_CLAIM_NS, 1); g_pk_in_peek = 0; }
+    if (!at) return;
+    g_pk_frame = f;
+    g_pk_in_peek = 1;
+    pk_run_ex(at, conts, depth, rest, nrest, cached ? PK_BUDGET_SUB_NS : PK_BUDGET_CLAIM_NS, 1);
+    g_pk_in_peek = 0;
+    // 短推演没有窗口跟踪后续排队提交。只允许在当前提交内接着推，不跨提交保留队列游标。
+    if (cached && g_pk.resumable == 1) g_pk.resumable = 0;
 }
+void rp_peek_on_shader_miss(void) { pk_before_shader(0); }
+void rp_peek_on_shader_build(void) { pk_before_shader(1); }
 // 不可跳的首遇管线要当场建（rp_draw_pipe_async 的接手之前）：记一笔接手；一帧第一次时从回放此刻往后推演，并开 1 秒窗口；
 //   之后每次接手，上一次推演截断了、截断处还在回放范围里（排队提交，或同一次提交）就从截断处接着推：大提交里提交线程每建一条，后台就多领一批
 static void rp_peek_on_claim(void) {

@@ -14664,7 +14664,7 @@ static void t_pipe_memo(void) {
     int same_tail = 0;
     for (size_t i = offsetof(nvn_gpu_pipe_desc, cfmt); i < sizeof d; i++) {
         nvn_gpu_pipe_desc m = d; ((uint8_t *)&m)[i] ^= 0x01;
-        if (!rp_pm_key_of(&m, &k1, &h1) || !memcmp(&k0, &k1, sizeof k0)) same_tail++;
+        if (!rp_pm_key_of(&m, &k1, &h1) || !memcmp(&k0, &k1, sizeof k0) || h0 == h1) same_tail++;
     }
     nvn_gpu_pipe_desc m = d; m.st[2].sh = &g_fsh[0]; CHECK(rp_pm_key_of(&m, &k1, &h1) && memcmp(&k0, &k1, sizeof k0));
     m = d; m.st[1].spec[0].bits = 4; CHECK(rp_pm_key_of(&m, &k1, &h1) && memcmp(&k0, &k1, sizeof k0));
@@ -14680,7 +14680,7 @@ static void t_pipe_memo(void) {
     nvn_gpu_pipe_desc da = d, db = d, dc = d; db.prim = 5; dc.prim = 6;
     CHECK(rp_pm_key_of(&da, &ka, &hx) && rp_pm_key_of(&db, &kb, &hx) && rp_pm_key_of(&dc, &kc, &hx));
     const struct { const struct rp_pm_key *k; uint64_t h; nvn_gpu_pipe p; } ks[3] = {
-        {&ka, 0x105, &tp[0]}, {&kb, 0x205, &tp[1]}, {&kc, 0x305, &tp[2]}};
+        {&ka, 0x105, &tp[0]}, {&kb, 0x105, &tp[1]}, {&kc, 0x305, &tp[2]}};   // A/B 故意连散列也相同，必须比较完整键
     const int seq[8] = {0, 1, 0, 1, 0, 2, 0, 1};
     int miss = 0, wrong = 0, a_after_c = 0;
     for (int i = 0; i < 8; i++) {

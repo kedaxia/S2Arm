@@ -14,7 +14,7 @@
 
 #include "nvn_backend.h"
 
-#define RP_PM_N        256u   // 表项总数，2 的幂；两路组相联（128 组 × 2 路）
+#define RP_PM_N        512u   // 表项总数，2 的幂；两路组相联（256 组 × 2 路）
 #define RP_PM_WAYS     2u
 _Static_assert(RP_PM_WAYS == 2, "rp_pm_get 的换出选法按两路写");
 #define RP_PM_SPEC_MAX 4u     // 各阶段特化常量合计超过这个数不进表（选层折叠只用 1 条）
@@ -28,25 +28,37 @@ struct rp_pm_key {
 };
 struct rp_pm_ent { uint64_t h; nvn_gpu_pipe p; uint64_t warm_frame; struct rp_pm_key k; };
 // 两路组相联：直接映射时两个交替用的配方只要散列落同一格就互相顶掉、每笔都进后端（键含着色器指针，
-//   落不落同格随地址布局变，约 1/256 的进程布局会撞上）。同组两路 + 每组记最近用的那一路，
+//   落不落同格随地址布局变）。同组两路 + 每组记最近用的那一路，
 //   未命中时先占空路、否则换掉较久没用的那路：同组两个交替配方都留得住。
 struct rp_pm { struct rp_pm_ent e[RP_PM_N]; uint8_t mru[RP_PM_N / RP_PM_WAYS]; uint64_t hits, misses; };
 
 // 由描述构造键；特化常量太多（不进表）返回 0
 static inline int rp_pm_key_of(const nvn_gpu_pipe_desc *d, struct rp_pm_key *k, uint64_t *h_out) {
-    memset(k, 0, sizeof *k);
+    // tail 有效字节会整段覆写。未用的特化常量和末尾对齐字节仍须确定为零。
+    memset(k, 0, offsetof(struct rp_pm_key, tail));
+    memset(k->tail + RP_PM_TAIL, 0, sizeof k->tail - RP_PM_TAIL);
     uint32_t ns = 0;
     for (int s = 0; s < 5; s++) {
         const uint32_t n = d->st[s].nspec;
         if (n > RP_PM_SPEC_MAX - ns) return 0;
         k->sh[s] = d->st[s].sh; k->nspec[s] = (uint8_t)n;
-        memcpy(&k->spec[ns], d->st[s].spec, n * sizeof d->st[s].spec[0]);
+        if (n) memcpy(&k->spec[ns], d->st[s].spec, n * sizeof d->st[s].spec[0]);
         ns += n;
     }
     memcpy(k->tail, (const uint8_t *)d + offsetof(nvn_gpu_pipe_desc, cfmt), RP_PM_TAIL);
-    uint64_t h = 0x9e3779b97f4a7c15ull;
+    // 四条独立的乘法链。散列只选组、筛候选；命中仍逐字节核对整把键。
+    const uint64_t mul = 0xff51afd7ed558ccdull;
+    uint64_t h0 = 0x9e3779b97f4a7c15ull, h1 = 1, h2 = 2, h3 = 3;
     const uint8_t *b = (const uint8_t *)k;
-    for (size_t i = 0; i + 8 <= sizeof *k; i += 8) { uint64_t w; memcpy(&w, b + i, 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 29; }
+    size_t i = 0;
+    for (; i + 32 <= sizeof *k; i += 32) {
+        uint64_t w[4]; memcpy(w, b + i, sizeof w);
+        h0 = (h0 ^ w[0]) * mul; h1 = (h1 ^ w[1]) * mul;
+        h2 = (h2 ^ w[2]) * mul; h3 = (h3 ^ w[3]) * mul;
+    }
+    uint64_t h = ((h0 ^ (h1 >> 31 | h1 << 33)) * mul) ^ ((h2 ^ (h3 >> 17 | h3 << 47)) * 0xc4ceb9fe1a85ec53ull);
+    for (; i + 8 <= sizeof *k; i += 8) { uint64_t w; memcpy(&w, b + i, 8); h = (h ^ w) * mul; }
+    h ^= h >> 33; h *= mul; h ^= h >> 33;
     *h_out = h ? h : 1;   // 0 留给空格
     return 1;
 }

@@ -426,12 +426,21 @@ int nvn_aq_peek(uint64_t *out, int cap) { int n = g_naq_fake < cap ? g_naq_fake 
 uint64_t rp_peek_count(int c);   // rp_peek.inc 读数：6 踢出、7 后端已有、8 在建、9 程序不在手、18 交后台取库、100 取库后踢出、101 取库回调 NULL
 void rp_peek_submit(const uint64_t *h, int n);
 void rp_peek_on_shader_miss(void);
+void rp_peek_on_shader_build(void) __attribute__((weak));
 static int g_miss_trigger, g_miss_seen_kicks;
+static int g_cached_build;
 int rp_shader_resolve(const struct rp_shader_req *q, const struct rp_prog **out) {
     if (g_miss_trigger == 1) {
         g_miss_trigger = 2;
         const uint64_t k0 = rp_peek_count(6);
-        rp_peek_on_shader_miss();
+        if (g_cached_build) {
+            if (rp_peek_on_shader_build) {
+                rp_peek_on_shader_build();
+                const uint64_t runs = rp_peek_count(0);
+                rp_peek_on_shader_build();
+                CHECK(rp_peek_count(0) == runs);   // 同帧再次从库建程序不再推演
+            }
+        } else rp_peek_on_shader_miss();
         g_miss_seen_kicks = (int)(rp_peek_count(6) - k0);
     }
     return fixture_shader_resolve(q, out);
@@ -688,18 +697,18 @@ static void c_peek_fetch(int busy) {
 }
 
 // P7) 前台现编前触发推演（rp_peek_on_shader_miss）：第一笔在 rp_shader_resolve 里触发，跳过第一笔自身，把同次提交后面的第 2、3 笔立刻踢给后台
-static void c_peek_shader_miss(void) {
+static void c_peek_shader_miss(int cached) {
     CASE_BEGIN(); g_peek = 1; g_claim_override = 1; session_begin();
     stream s = {0}; peek_stream(&s);
     nvn_be_set_frame(2);
-    g_miss_trigger = 1; g_miss_seen_kicks = 0;
+    g_cached_build = cached; g_miss_trigger = 1; g_miss_seen_kicks = 0;
     const uint64_t k0 = rp_peek_count(6);
     submit1(&s); fake_complete(NVN_GPU_DONE_OK);
-    printf("着色器现编前推演：第一笔解析内踢出 %d 条，累计踢出 %llu 条（读数）\n", g_miss_seen_kicks, (unsigned long long)(rp_peek_count(6) - k0));
+    printf("着色器%s前推演：第一笔解析内踢出 %d 条，累计踢出 %llu 条（读数）\n", cached ? "从库创建" : "现编", g_miss_seen_kicks, (unsigned long long)(rp_peek_count(6) - k0));
     CHECK(g_miss_trigger == 2);
     CHECK(g_miss_seen_kicks == 2);   // 第 1 笔自身被 skip_first 跳过，只提前踢出后面的第 2、3 笔
     g_miss_trigger = 0; session_end(); g_peek = 0; g_claim_override = 0;
-    CASE_END("首遇推演：前台现编前触发推演跳过当前绘制，提前并行踢出同提交后续配方");
+    CASE_END(cached ? "首遇推演：从库创建前提前准备后续配方" : "首遇推演：前台现编前触发推演跳过当前绘制，提前并行踢出同提交后续配方");
 }
 // 可跳（期望 2 笔）：闸一直扣着，这笔必等满单项上限后跳过，放闸交 session_end。原先定时 80 ms 放闸，
 //   赌「20 ms 的单项等待一定在 80 ms 前回来」：负载高时等待被拖过 80 ms，闸已放、后台建好，这笔就画了（12-11 main 42c8e2adf 门禁红 draws=3、复跑绿）。
@@ -969,7 +978,7 @@ int main(int argc, char **argv) {
         g_item_ms = 30; g_frame_ms = 100; g_unsafe_ms = 300;
         c_steady_skip(); c_same_ident_new_shaders(); c_first_frame_waits(); c_ssbo_waits(); c_occl_waits(); c_tf_not_fu_skip(); c_frame_budget(); c_stuck_cap(); c_stop_discards();
         c_claim(-1); c_claim(1); c_claim(0);
-        c_peek_three(); c_peek_identical(); c_peek_superset(); c_peek_queued(); c_peek_dss(); c_peek_fetch(0); c_peek_fetch(1); c_peek_shader_miss();
+        c_peek_three(); c_peek_identical(); c_peek_superset(); c_peek_queued(); c_peek_dss(); c_peek_fetch(0); c_peek_fetch(1); c_peek_shader_miss(0); c_peek_shader_miss(1);
         c_peek_big_submit(0); c_peek_big_submit(1);
         c_peek_compute(0); c_peek_compute(1); c_peek_compute(2); c_peek_cs_retry(); c_peek_tensor();
     }
