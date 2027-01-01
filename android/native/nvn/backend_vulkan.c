@@ -5075,7 +5075,7 @@ static void plc_created(void) {
     if (pthread_mutex_trylock(&g_plc_mu) != 0) return;
     if (g_plc && !(__atomic_load_n(&g_plcw_busy, __ATOMIC_ACQUIRE) & PLCW_BUSY) && !g.device_lost &&
         plc_midrun_due(__atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE)))
-        if (plc_delta_on()) (void)plcd_start_locked(0);
+        (void)(plc_delta_on() ? plcd_start_locked(0) : plcw_start_locked(1));
     pthread_mutex_unlock(&g_plc_mu);
 }
 
@@ -6039,7 +6039,7 @@ int nvn_gpu_vk_pipe_cache_kick(void) {
     if (pthread_mutex_trylock(&g_plc_mu) == 0) {   // 拿不到锁 = 有人在取数 / 收尾：这一轮不抢，下一轮再判
         if (g_plc && g_plc_dir[0] && !g.device_lost && !(__atomic_load_n(&g_plcw_busy, __ATOMIC_ACQUIRE) & PLCW_BUSY) &&
             __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE) > __atomic_load_n(&g_plc_made_saved, __ATOMIC_RELAXED))
-            if (plc_delta_on()) started = plcd_start_locked(0);
+            started = plc_delta_on() ? plcd_start_locked(0) : plcw_start_locked(1);
         pthread_mutex_unlock(&g_plc_mu);
     }
     pipe_call_leave();
@@ -6052,13 +6052,13 @@ int nvn_gpu_vk_pipe_cache_kick(void) {
 //   主缓存起局后只读（新管线编进当前段），这时取它与停局取到的是同一份；身份照常首尾相接（同停局那条回执路径）。
 //   增量模式以外同 kick。返回 1 = 派了写者。
 int nvn_gpu_vk_pipe_cache_background(void) {
-    
+    if (!plc_delta_on()) return nvn_gpu_vk_pipe_cache_kick();
     if (!pipe_call_enter(NULL)) return 0;
     int started = 0;
     if (pthread_mutex_trylock(&g_plc_mu) == 0) {
         if (g_plc && g_plc_dir[0] && !g.device_lost && !(__atomic_load_n(&g_plcw_busy, __ATOMIC_ACQUIRE) & PLCW_BUSY) &&
-            (plc_delta_on() ? (g_plc_compact || g_pld_recheck || __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE) > g_plc_committed) : __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE) > __atomic_load_n(&g_plc_made_saved, __ATOMIC_RELAXED)))
-            started = plc_delta_on() ? plcd_start_locked(1) : plcw_start_locked(1);
+            (g_plc_compact || g_pld_recheck || __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE) > g_plc_committed))
+            started = plcd_start_locked(1);
         pthread_mutex_unlock(&g_plc_mu);
     }
     pipe_call_leave();
