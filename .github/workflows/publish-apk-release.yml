@@ -1,12 +1,14 @@
 name: Publish APK Release
 
 on:
+  workflow_run:
+    workflows: ["Build Android APK"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       run_id:
         description: 'Build Android APK 的成功 Run ID'
         required: true
-        default: '53095610369'
         type: string
       tag_name:
         description: 'Release 标签名（留空自动生成）'
@@ -20,12 +22,13 @@ permissions:
 
 jobs:
   publish:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Download built APK and publish Release
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          SOURCE_RUN_ID: ${{ inputs.run_id }}
+          SOURCE_RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
           CUSTOM_TAG: ${{ inputs.tag_name }}
         run: |
           mkdir -p "$RUNNER_TEMP/dl"
@@ -34,8 +37,22 @@ jobs:
           test -f "$APK_PATH"
           SHA=$(sha256sum "$APK_PATH" | awk '{print $1}')
           TAG="${CUSTOM_TAG:-android-$(date -u +%Y%m%d)-r${GITHUB_RUN_NUMBER}}"
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          基于上游主线 \`96c8bfc\`（2026-12-30）云端构建，已使用固定签名密钥签名（后续自建版本可直接覆盖安装）。
+
+          ### 相比官方 v0.8.6（2026-12-25）的安卓端核心更新
+          - **性能、帧率与功耗**：GPU Turbo 在非 GPU 瓶颈下自动跳过/释放锁频降低发热耗电；收回 v0.8.4 提交开销回退并优化跨线程 WaitEvent、GMEM 查表与纹理扫描；新增直连层首帧管线预热门；帧率自动档不再误选 ≤30 帧补丁，平均 ≥55 帧不降档。
+          - **画面与兼容性**：默认按页保护 + 大池双镜像修复植被/树隔帧闪烁（#3545）；修复读档黑屏（\`VK_EXT_shader_viewport_index_layer\`）与窄子组 3D 全黑；新增驱动建管线防崩安全阀、显存不足打包重试、无绑定存储图像池及宽屏画布裁剪精修；支持无任天堂 SDK 入口程序启动（#3631）与 OpenGL 回退判定优化（#3594）。
+          - **音频**：修复安卓蓝牙 960 帧拉取缓冲回收时机，停播期间不再误放回（#3632）。
+          - **出包、Mod 与日常体验**：修复部分内核缺 \`AT_MINSIGSTKSZ\` 导致出包崩溃（exit 139）；空间不足改为提示、后台受限时退回前台继续、支持 Switch 2 NUP 容器；优化 Mod zip 流式导入与后台秒删游戏/清缓存。
+
+          ### 安装说明
+          - **无需重新出包**：v0.8.6 出好的游戏包可直接导入游玩（旧包离线着色器库未命中部分将自动按需现编）。
+          - **首次换装自签版**：因签名与官方版不同，首次安装需先备份存档并卸载官方版；本版本起使用固定密钥，后续更新可直接覆盖安装。
+          - **SHA-256**：\`${SHA}\`（来源构建 Run \`${SOURCE_RUN_ID}\`）
+          EOF
           gh release create "$TAG" "${APK_PATH}#S2Arm-Android.apk" \
             -R "$GITHUB_REPOSITORY" \
             --target main \
             --title "S2Arm Android (${TAG})" \
-            --notes "Built from run ${SOURCE_RUN_ID}, SHA-256: ${SHA}"
+            --notes-file "$RUNNER_TEMP/notes.md"
