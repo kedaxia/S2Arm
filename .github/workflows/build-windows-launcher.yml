@@ -1,0 +1,217 @@
+name: Build Windows Launcher
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '可选：自定义 Release 标签名（留空自动生成）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-assets:
+    name: Prepare shared assets (fonts, tzdata, Android identity)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate 7 open shared fonts (.bfttf)
+        run: |
+          set -euxo pipefail
+          python3 -m venv "$RUNNER_TEMP/fontenv"
+          "$RUNNER_TEMP/fontenv/bin/python" -m pip install --disable-pip-version-check -q --only-binary=:all: -r pack/fonts/requirements.txt
+          "$RUNNER_TEMP/fontenv/bin/python" pack/fonts/make_open_fonts.py build/win-assets/fonts
+          test "$(find build/win-assets/fonts -name '*.bfttf' | wc -l)" = "7"
+
+      - name: Generate Tzdata/output
+        run: |
+          set -euxo pipefail
+          bash services/systemdata/make_tzdata.sh --prepare-sources
+          bash services/systemdata/make_tzdata.sh --bundle-to build/win-assets/tzdata
+          cat build/win-assets/tzdata/output/version.txt
+
+      - name: Generate Android direct compiler identity.json
+        run: |
+          set -euxo pipefail
+          bash android/cs/build.sh --direct-identity
+          mkdir -p build/win-assets/android-engine
+          cp build/android-direct/identity.json build/win-assets/android-engine/identity.json
+          sha256sum build/win-assets/android-engine/identity.json
+
+      - name: Upload shared assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-build-assets
+          path: build/win-assets
+          retention-days: 1
+
+  build-windows:
+    name: Build Windows Installer (x64)
+    needs: prepare-assets
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      PYTHONUTF8: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tag local build version
+        shell: bash
+        run: git tag -f v0.8.7-custom HEAD
+
+      - name: Download shared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: win-build-assets
+          path: build/win-assets
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: compat/tree/global.json
+
+      - name: Setup Rust 1.99.1, Ninja, LLVM/Clang, zstd 1.5.7, rewriter deps, Inno Setup 6.7.4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # 1. Pinned Rust toolchain (tools/rust_pin.py)
+          rustup toolchain install 1.99.1 --profile minimal
+
+          # 2. Ensure Ninja and Clang/Clang++ on PATH
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            $llvm = @('C:\Program Files\LLVM\bin', 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin') | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($llvm) { Add-Content $env:GITHUB_PATH $llvm; $env:PATH = "$llvm;$env:PATH" }
+          }
+          cmake --version
+          ninja --version
+          clang --version
+
+          # 3. Pinned zstd-v1.5.7-win64
+          $zstdZip = Join-Path $env:RUNNER_TEMP 'zstd-v1.5.7-win64.zip'
+          Invoke-WebRequest -Uri 'https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip' -OutFile $zstdZip
+          Expand-Archive -Path $zstdZip -DestinationPath $env:RUNNER_TEMP -Force
+          $zstdDir = Join-Path $env:RUNNER_TEMP 'zstd-v1.5.7-win64'
+          if (-not (Test-Path (Join-Path $zstdDir 'zstd.exe'))) { throw "zstd.exe not found in $zstdDir" }
+          Add-Content $env:GITHUB_ENV "S2A_RT_ZSTD=$zstdDir"
+
+          # 4. Pinned rewriter deps (Capstone 5.0.7 / LZ4 4.4.5)
+          $rewriterDir = Join-Path $env:RUNNER_TEMP 'rewriter-deps'
+          python runtime/rewriter/prepare_deps.py $rewriterDir
+          Add-Content $env:GITHUB_ENV "S2A_REWRITER_DEPS=$rewriterDir"
+
+          # 5. Pinned Inno Setup 6.7.4 (launchers/windows/installer/installer.json)
+          $innoExe = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $innoExe
+          $innoHash = (Get-FileHash $innoExe -Algorithm SHA256).Hash.ToLower()
+          if ($innoHash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') { throw "Inno Setup hash mismatch: $innoHash" }
+          $innoDir = Join-Path $env:RUNNER_TEMP 'InnoSetup'
+          Start-Process -FilePath $innoExe -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /NORESTART /NOICONS /DIR=`"$innoDir`"" -Wait
+          if (-not (Test-Path (Join-Path $innoDir 'ISCC.exe'))) { throw "ISCC.exe not found in $innoDir" }
+
+      - name: Align VC++ Redist version with hosted runner if needed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python - << 'PY'
+          import hashlib, re
+          from pathlib import Path
+          f = Path('launchers/windows/bundle_runtime_win.py')
+          text = f.read_text(encoding='utf-8')
+          m = re.search(r'VC_RUNTIME_VERSION\s*=\s*"([^"]+)"', text)
+          pinned = m.group(1)
+          if list(Path('C:/').glob(f'Program Files*/Microsoft Visual Studio/*/*/VC/Redist/MSVC/{pinned}/x64/Microsoft.VC143.CRT')):
+              print(f'Exact VC Redist {pinned} found.')
+          else:
+              cands = sorted(Path('C:/').glob('Program Files*/Microsoft Visual Studio/*/*/VC/Redist/MSVC/*/x64/Microsoft.VC143.CRT'))
+              if not cands:
+                  raise SystemExit('No Microsoft.VC143.CRT found on runner')
+              chosen = cands[-1]
+              ver = chosen.parents[1].name
+              print(f'Using runner VC Redist {ver} at {chosen}')
+              text = text.replace(f'VC_RUNTIME_VERSION = "{pinned}"', f'VC_RUNTIME_VERSION = "{ver}"')
+              for dll in ('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'):
+                  sha = hashlib.sha256((chosen / dll).read_bytes()).hexdigest()
+                  text = re.sub(rf'("{dll}":\s*")[0-9a-f]{{64}}(")', rf'\g<1>{sha}\2', text)
+              f.write_text(text, encoding='utf-8')
+          PY
+
+      - name: Assemble Windows bundle (Engine + Prepare + Runtime + Fonts)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:S2A_ANDROID_ENGINE_DIR = (Resolve-Path 'build/win-assets/android-engine').Path
+          $env:S2A_SOURCE_ID = (git rev-parse HEAD).Trim()
+          $target = Join-Path $env:RUNNER_TEMP 'S2Arm-win'
+          python -X utf8 launchers/windows/bundle_win.py $target --tzdata build/win-assets/tzdata --fonts build/win-assets/fonts
+
+      - name: Build S2Arm.exe GUI launcher (NativeAOT win-x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $appOut = Join-Path $env:RUNNER_TEMP 'S2Arm-win-app'
+          $target = Join-Path $env:RUNNER_TEMP 'S2Arm-win'
+          dotnet publish launchers/windows/launcher/App/S2Arm.csproj -c Release -r win-x64 --self-contained true -p:S2ArmRelease=true -o $appOut
+          Get-ChildItem $appOut -Filter '*.pdb' -Recurse | Remove-Item -Force
+          Copy-Item -Path "$appOut\*" -Destination $target -Recurse -Force
+          if (-not (Test-Path (Join-Path $target 'S2Arm.exe'))) { throw 'S2Arm.exe missing' }
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = Join-Path $env:RUNNER_TEMP 'S2Arm-win'
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          $iscc = Join-Path $env:RUNNER_TEMP 'InnoSetup\ISCC.exe'
+          & $iscc "/DSourceDir=$target" "/DAppVersion=0.8.7-custom" "/O$dist" "launchers\windows\installer\S2Arm.iss"
+          Get-ChildItem $dist
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: S2Arm-Windows-Setup
+          path: ${{ runner.temp }}/dist/*.exe
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CUSTOM_TAG: ${{ inputs.release_tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'dist') -Filter '*.exe' | Select-Object -First 1
+          if (-not $exe) { throw 'Setup exe not found' }
+          $sha = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+          $dateStr = (Get-Date).ToUniversalTime().ToString('yyyyMMdd')
+          $tag = if ($env:CUSTOM_TAG) { $env:CUSTOM_TAG } else { "windows-$dateStr-r$env:GITHUB_RUN_NUMBER" }
+          $notesFile = Join-Path $env:RUNNER_TEMP 'notes.md'
+          @"
+          基于上游主线 ``96c8bfc``（2026-12-30）云端构建的 Windows x64 启动器与出包安装包（含安卓出包完整工具链，不含 Mac 端 iOS 预编壳）。
+
+          ### 相比官方 v0.8.6（2026-12-25）的 Windows 端核心更新
+          - **启动器交互**：游戏库繁忙时「添加游戏」不再灰掉或无响应，显示等待任务并支持取消；删除游戏与清理缓存改为秒移回收站后台真删；Windows 诊断导出提速并收录直连抽取日志；补充杀软主动防御排查提示。
+          - **出包稳定性与硬盘保护**：Unreal ``.pak`` 游戏解码器拿不到时不再中止出包（改为黄字警告继续）；自动识别外接机械硬盘并限流防止卡死；出包结果逐条列出未编进包的补丁/金手指；修复 Switch 2 只读残留目录清理、大小写路径出包失败（#3470）与 ``nx_unpack`` zstd 帧尾误读。
+          - **安卓出包配合**：内置 12 月 25–30 日全部着色器翻译器修复（宽子组、GMEM 查表等）与 OpenGL 款 ``gl_guest`` 能力清单标记，适配新版自建安卓 APK。
+
+          ### 说明
+          - **用途**：本安装包适用于给安卓端出包（不带 iOS/Apple TV 预编壳）。
+          - **SHA-256**：``$sha``
+          "@ | Set-Content -Path $notesFile -Encoding UTF8
+          gh release create $tag "$($exe.FullName)#$($exe.Name)" -R $env:GITHUB_REPOSITORY --target main --title "S2Arm Windows ($tag)" --notes-file $notesFile
