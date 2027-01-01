@@ -94,6 +94,7 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal
 
           # 2. Ensure Ninja and Visual Studio's matched LLVM Clang/Clang++ at front of PATH
+          #    Do NOT export global CC/CXX so cargo (ring) and cmake (rewriter) keep using MSVC cl.exe.
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
             choco install ninja -y --no-progress
           }
@@ -107,9 +108,7 @@ jobs:
           $cxxExe = Join-Path $llvmBin 'clang++.exe'
           if (-not (Test-Path $cxxExe)) { throw "clang++.exe not found at $cxxExe" }
           Add-Content $env:GITHUB_PATH $llvmBin
-          $env:PATH = "$llvmBin;$env:PATH"
-          Add-Content $env:GITHUB_ENV "CC=$ccExe"
-          Add-Content $env:GITHUB_ENV "CXX=$cxxExe"
+          $env:PATH = "$llvmBin;" + (($env:PATH -split ';' | Where-Object { $_ -and $_ -notmatch '(?i)(strawberry|msys64|mingw)' }) -join ';')
           Add-Content $env:GITHUB_ENV "S2A_CC=$ccExe"
           Add-Content $env:GITHUB_ENV "S2A_CXX=$cxxExe"
           cmake --version
@@ -119,8 +118,14 @@ jobs:
           # 3. 2-second C + C++17 shared-library smoke test (verify MSVC STL + /Brepro + /EXPORT)
           $smokeDir = Join-Path $env:RUNNER_TEMP 'clang-smoke'
           New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
-          Set-Content -Path (Join-Path $smokeDir 't.cpp') -Value '#include <vector>'`n'#include <string>'`n'extern "C" int smoke_fn() { std::vector<std::string> v = {"ok"}; return (int)v.size(); }'
-          & $cxxExe -std=c++17 -O2 -shared -o (Join-Path $smokeDir 't.dll') (Join-Path $smokeDir 't.cpp') -Wl,/Brepro -Wl,/EXPORT:smoke_fn
+          $smokeCpp = Join-Path $smokeDir 't.cpp'
+          $smokeDll = Join-Path $smokeDir 't.dll'
+          Set-Content -Path $smokeCpp -Value @(
+            '#include <vector>',
+            '#include <string>',
+            'extern "C" int smoke_fn() { std::vector<std::string> v = {"ok"}; return (int)v.size(); }'
+          )
+          & $cxxExe '-std=c++17' '-O2' '-shared' '-o' $smokeDll $smokeCpp '-Wl,/Brepro' '-Wl,/EXPORT:smoke_fn'
           if ($LASTEXITCODE -ne 0) { throw "Clang C++17 smoke test failed" }
           Write-Host "Clang C++17 + MSVC STL + /Brepro smoke test OK"
 
@@ -177,10 +182,24 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # Strip Strawberry/MSYS2/MinGW from PATH so nxfmt.py shutil.which('cc') never picks MinGW GCC
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and $_ -notmatch '(?i)(strawberry|msys64|mingw)' }) -join ';'
+          python -c "import shutil; print('cc=', shutil.which('cc'), 'clang=', shutil.which('clang'), 'clang++=', shutil.which('clang++'))"
           $env:S2A_ANDROID_ENGINE_DIR = (Resolve-Path 'build/win-assets/android-engine').Path
           $env:S2A_SOURCE_ID = (git rev-parse HEAD).Trim()
           $target = Join-Path $env:RUNNER_TEMP 'S2Arm-win'
           python -X utf8 launchers/windows/bundle_win.py $target --tzdata build/win-assets/tzdata --fonts build/win-assets/fonts
+
+      - name: Dump prepare logs on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          if (Test-Path 'build/windows/prepare-logs') {
+            Get-ChildItem 'build/windows/prepare-logs' -Filter '*.log' | ForEach-Object {
+              Write-Host "===== $($_.Name) (last 40 lines) ====="
+              Get-Content $_.FullName -Tail 40
+            }
+          }
 
       - name: Build S2Arm.exe GUI launcher (NativeAOT win-x64)
         shell: pwsh
