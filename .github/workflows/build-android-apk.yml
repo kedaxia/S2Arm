@@ -1,0 +1,63 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Android Docker toolchain image
+        run: |
+          docker build --platform linux/amd64 -t s2arm-android-build:1 android/docker
+          docker volume create s2arm-android-build-cache
+          docker run --rm --user 0:0 -v s2arm-android-build-cache:/cache s2arm-android-build:1 chown -R "$(id -u):$(id -g)" /cache
+
+      - name: Build universal release APK
+        run: |
+          python3 android/tools/engine_template.py --out "$RUNNER_TEMP/engine" --without-payload
+
+      - name: Sign APK
+        env:
+          S2ARM_SIGNING_KEY_B64: ${{ secrets.S2ARM_SIGNING_KEY_B64 }}
+        run: |
+          cp "$RUNNER_TEMP/engine/universal-unsigned.apk" "$RUNNER_TEMP/S2Arm-Android.apk"
+          KEY_FILE="$RUNNER_TEMP/signing-key.json"
+          if [ -n "$S2ARM_SIGNING_KEY_B64" ]; then
+            printf '%s' "$S2ARM_SIGNING_KEY_B64" | base64 -d > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+            KEY_MODE="persistent (repo secret)"
+          else
+            python3 android/tools/apk_sign.py key "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+            KEY_MODE="ephemeral (one-time)"
+          fi
+          python3 android/tools/apk_sign.py sign "$RUNNER_TEMP/S2Arm-Android.apk" "$KEY_FILE"
+          rm -f "$KEY_FILE"
+          ls -lh "$RUNNER_TEMP/S2Arm-Android.apk"
+          SHA=$(sha256sum "$RUNNER_TEMP/S2Arm-Android.apk" | awk '{print $1}')
+          {
+            echo "### S2Arm-Android.apk"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Signing key: ${KEY_MODE}"
+            echo "- SHA-256: \`${SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload S2Arm-Android.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: S2Arm-Android-apk
+          path: ${{ runner.temp }}/S2Arm-Android.apk
+          retention-days: 30name: Build Android APK
