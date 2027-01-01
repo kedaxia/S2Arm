@@ -8,6 +8,7 @@ permissions:
 
 jobs:
   build-apk:
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -53,15 +54,13 @@ jobs:
         run: |
           cp "$RUNNER_TEMP/engine/universal-unsigned.apk" "$RUNNER_TEMP/S2Arm-Android.apk"
           KEY_FILE="$RUNNER_TEMP/signing-key.json"
-          if [ -n "$S2ARM_SIGNING_KEY_B64" ]; then
-            printf '%s' "$S2ARM_SIGNING_KEY_B64" | base64 -d > "$KEY_FILE"
-            chmod 600 "$KEY_FILE"
-            KEY_MODE="persistent (repo secret)"
-          else
-            python3 android/tools/apk_sign.py key "$KEY_FILE"
-            chmod 600 "$KEY_FILE"
-            KEY_MODE="ephemeral (one-time)"
+          if [ -z "$S2ARM_SIGNING_KEY_B64" ]; then
+            echo "::error::S2ARM_SIGNING_KEY_B64 is required for an updatable release APK."
+            exit 1
           fi
+          printf '%s' "$S2ARM_SIGNING_KEY_B64" | base64 -d > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          KEY_MODE="persistent (repo secret)"
           python3 android/tools/apk_sign.py sign "$RUNNER_TEMP/S2Arm-Android.apk" "$KEY_FILE"
           rm -f "$KEY_FILE"
           ls -lh "$RUNNER_TEMP/S2Arm-Android.apk"

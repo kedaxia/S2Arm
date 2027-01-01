@@ -22,7 +22,12 @@ permissions:
 
 jobs:
   publish:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: >-
+      ${{ github.ref == 'refs/heads/main' &&
+          (github.event_name == 'workflow_dispatch' ||
+           (github.event.workflow_run.conclusion == 'success' &&
+            github.event.workflow_run.head_branch == 'main' &&
+            github.event.workflow_run.head_repository.full_name == github.repository)) }}
     runs-on: ubuntu-latest
     steps:
       - name: Download built APK and publish Release
@@ -31,6 +36,23 @@ jobs:
           SOURCE_RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
           CUSTOM_TAG: ${{ inputs.tag_name }}
         run: |
+          if [[ ! "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Run ID must be numeric."
+            exit 1
+          fi
+          SOURCE_RUN_JSON=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID")
+          EXPECTED_WORKFLOW_ID=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build-android-apk.yml" --jq '.id')
+          if ! jq -e --arg repository "$GITHUB_REPOSITORY" --argjson workflow_id "$EXPECTED_WORKFLOW_ID" '
+            .head_repository.full_name == $repository and
+            .head_branch == "main" and
+            .conclusion == "success" and
+            .event == "workflow_dispatch" and
+            .workflow_id == $workflow_id
+          ' <<< "$SOURCE_RUN_JSON" >/dev/null; then
+            echo "::error::Only successful Build Android APK runs from this repository's main branch can be published."
+            exit 1
+          fi
+          SOURCE_SHA=$(jq -r '.head_sha' <<< "$SOURCE_RUN_JSON")
           mkdir -p "$RUNNER_TEMP/dl"
           gh run download "$SOURCE_RUN_ID" -R "$GITHUB_REPOSITORY" -n S2Arm-Android-apk -D "$RUNNER_TEMP/dl"
           APK_PATH=$(find "$RUNNER_TEMP/dl" -maxdepth 3 -name 'S2Arm-Android.apk' | head -n 1)
@@ -38,7 +60,7 @@ jobs:
           SHA=$(sha256sum "$APK_PATH" | awk '{print $1}')
           TAG="${CUSTOM_TAG:-android-$(date -u +%Y%m%d)-r${GITHUB_RUN_NUMBER}}"
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          基于上游主线 \`96c8bfc\`（2026-12-30）云端构建，已使用固定签名密钥签名（后续自建版本可直接覆盖安装）。
+          基于主线提交 \`${SOURCE_SHA}\` 云端构建，已使用固定签名密钥签名（后续自建版本可直接覆盖安装）。
 
           ### 相比官方 v0.8.6（2026-12-25）的安卓端核心更新
           - **性能、帧率与功耗**：GPU Turbo 在非 GPU 瓶颈下自动跳过/释放锁频降低发热耗电；收回 v0.8.4 提交开销回退并优化跨线程 WaitEvent、GMEM 查表与纹理扫描；新增直连层首帧管线预热门；帧率自动档不再误选 ≤30 帧补丁，平均 ≥55 帧不降档。
@@ -48,11 +70,11 @@ jobs:
 
           ### 安装说明
           - **无需重新出包**：v0.8.6 出好的游戏包可直接导入游玩（旧包离线着色器库未命中部分将自动按需现编）。
-          - **首次换装自签版**：因签名与官方版不同，首次安装需先备份存档并卸载官方版；本版本起使用固定密钥，后续更新可直接覆盖安装。
+          - **首次换装自签版**：因签名与官方版不同，首次安装需先备份存档并卸载官方版；本仓库固定密钥签名的后续版本可直接覆盖安装。
           - **SHA-256**：\`${SHA}\`（来源构建 Run \`${SOURCE_RUN_ID}\`）
           EOF
           gh release create "$TAG" "${APK_PATH}#S2Arm-Android.apk" \
             -R "$GITHUB_REPOSITORY" \
-            --target main \
+            --target "$SOURCE_SHA" \
             --title "S2Arm Android (${TAG})" \
             --notes-file "$RUNNER_TEMP/notes.md"
