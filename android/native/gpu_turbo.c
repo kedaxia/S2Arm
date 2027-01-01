@@ -112,6 +112,7 @@ static const char *why_text(int why) {
     case S2A_TURBO_WHY_NO_GAIN: return "没有收益";
     case S2A_TURBO_WHY_NOT_GPU: return "瓶颈不在 GPU，连续五窗未见持续收益，冷却 30 秒";
     case S2A_TURBO_WHY_POWER: return "系统高温或省电，解除后冷却 30 秒";
+    case S2A_TURBO_WHY_RECHECK: return "提频满时长，定期释放复核收益";
     default: return "-";
     }
 }
@@ -312,12 +313,14 @@ static void *gpu_turbo_main(void *arg) {
             gq_poll(&gq, now);
             const int idle_now = s2a_idle_is_active();
             const struct s2a_present_progress p = s2a_android_session_progress();
+            const int therm = dm_thermal_now();
             const struct s2a_turbo_in in = {
                 .now_ns = now,
                 .frames = p.frames, .changes = p.changes,
                 .period_ns = p.period_ns,
                 .mode = unavailable ? S2A_TURBO_OFF : read_gpu_mode(),
-                .power_limited = dm_thermal_now() >= 2 || dm_low_power_now(),
+                .power_limited = therm >= 2 || dm_low_power_now(),
+                .warm = therm == 1,
                 .foreground = !idle_now && atomic_load(&g_fg), .surface = atomic_load(&g_surface), .stopped = atomic_load(&g_stop),
                 .fq_work = gq.work, .fq_time = gq.time, .max_khz = gq.max_khz,
                 .gpu_work_ns = atomic_load_explicit(&g_gpu_work_ns, memory_order_relaxed),
