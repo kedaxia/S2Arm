@@ -60,4 +60,4 @@ jobs:
         with:
           name: S2Arm-Android-apk
           path: ${{ runner.temp }}/S2Arm-Android.apk
-          retention-days: 30name: Build Android APK
+          retention-days: 30
