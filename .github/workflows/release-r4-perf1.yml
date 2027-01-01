@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2027 S2Arm contributors
+# 仅发布指定构建的已签名产物。既不检出源码，也不读取签名密钥。
+name: Publish Android r4 perf1
+on:
+  push:
+    branches: [android/replay-stutter-ac34153]
+    paths: ['.github/workflows/release-r4-perf1.yml']
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'kedaxia/S2Arm' && github.event.before == '79d51e44917e089c0e62e511a550297832fbac28'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify and publish signed artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 53144094148 -R "$GITHUB_REPOSITORY" -n S2Arm-Android-apk -D "$RUNNER_TEMP/dl"
+          cd "$RUNNER_TEMP/dl"
+          echo '59682f9f9c686bd62ca6af484e2fd34bf28ced89272606fd9965c9b6aa1be8ad  S2Arm-Android.apk' | sha256sum --check
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          适用于 Android ARM64 设备。基于本仓库 r4 优化 NVN 回放，保持原有分辨率和画质设置。
+
+          ### 本次改动
+
+          - 从着色器库或磁盘缓存创建设备对象时，提前为后续绘制准备管线，减少首次遇到新管线时的等待。
+          - 扩大管线缓存，缩短查找耗时，保留完整描述比对。
+          - 简化 CPU 纹理解排的地址计算，减少重复运算。
+
+          ### 安装与验证
+
+          下载下方的 **S2Arm-Android.apk**。安装包与本仓库 Android r4 的包名、签名证书一致，r4 用户可直接覆盖安装。若系统提示签名冲突，请保留原应用和数据，先核对安装来源。
+
+          已通过 APK v2 签名验证、16 KB 对齐检查，以及 [NVN 回放和着色器测试](https://github.com/kedaxia/S2Arm/actions/runs/53144804017)。手机实机帧率和卡顿改善幅度尚未验证。
+
+          [构建记录](https://github.com/kedaxia/S2Arm/actions/runs/53144094148) · [源码提交](https://github.com/kedaxia/S2Arm/commit/cd2e6b35ee981cb79908cc1a13564378fc1094c0)
+
+          SHA-256 `59682f9f9c686bd62ca6af484e2fd34bf28ced89272606fd9965c9b6aa1be8ad`
+          NOTES
+          gh release create android-20270101-r4-perf1 S2Arm-Android.apk \
+            -R "$GITHUB_REPOSITORY" --target cd2e6b35ee981cb79908cc1a13564378fc1094c0 \
+            --title 'S2Arm Android 性能优化版 (android-20270101-r4-perf1)' \
+            --notes-file "$RUNNER_TEMP/notes.md" --latest
