@@ -1,0 +1,41 @@
+name: Publish APK Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Build Android APK 的成功 Run ID'
+        required: true
+        default: '53095610369'
+        type: string
+      tag_name:
+        description: 'Release 标签名（留空自动生成）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built APK and publish Release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ inputs.run_id }}
+          CUSTOM_TAG: ${{ inputs.tag_name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dl"
+          gh run download "$SOURCE_RUN_ID" -R "$GITHUB_REPOSITORY" -n S2Arm-Android-apk -D "$RUNNER_TEMP/dl"
+          APK_PATH=$(find "$RUNNER_TEMP/dl" -maxdepth 3 -name 'S2Arm-Android.apk' | head -n 1)
+          test -f "$APK_PATH"
+          SHA=$(sha256sum "$APK_PATH" | awk '{print $1}')
+          TAG="${CUSTOM_TAG:-android-$(date -u +%Y%m%d)-r${GITHUB_RUN_NUMBER}}"
+          gh release create "$TAG" "${APK_PATH}#S2Arm-Android.apk" \
+            -R "$GITHUB_REPOSITORY" \
+            --target main \
+            --title "S2Arm Android (${TAG})" \
+            --notes "Built from run ${SOURCE_RUN_ID}, SHA-256: ${SHA}"
