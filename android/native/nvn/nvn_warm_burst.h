@@ -39,3 +39,5 @@ static inline int warm_draw_busy(unsigned creating, uint64_t now, uint64_t last_
     return creating > 0 || (last_end && now - last_end < tail_ns);
 #endif
 }
+// 后台预热（首帧门打开后）的节奏限制：连续建满 limit 条后让出一次短休眠，避免单帧内连续建上百条管线争抢 g_mu 与驱动缓存锁。limit == 0 表示不限速；返回 1 时已清零 *burst。
+static inline int warm_settled_pace_due(unsigned *burst, unsigned limit) { if (!limit) return 0; if (++(*burst) < limit) return 0; *burst = 0; return 1; }
