@@ -133,19 +133,11 @@ static void test_auto_release(void) {
     CHECK(s.st.active == 1);
     held = 0; while (sim_tick(&s, 29.0)) { held++; if (held > 800) break; }
     CHECK(held >= 476 && held <= 484);   // 约 120 s
-    // 再反复：240 s
-    CHECK(sim_first_on(&s, 17.0, 40) == 12);
-    held = 0; while (sim_tick(&s, 29.0)) { held++; if (held > 1500) break; }
-    CHECK(held >= 956 && held <= 964);
-    // 再反复：480 s；之后一直反复：封顶 600 s
-    CHECK(sim_first_on(&s, 17.0, 40) == 12);
-    held = 0; while (sim_tick(&s, 29.0)) { held++; if (held > 4000) break; }
-    CHECK(held >= 1916 && held <= 1924);
-    for (int i = 0; i < 3; i++) {
-        CHECK(sim_first_on(&s, 17.0, 40) == 12);
-        held = 0; while (sim_tick(&s, 29.0)) { held++; if (held > 4000) break; }
-        CHECK(held >= 2396 && held <= 2404);   // 封顶 600 s，不再翻倍
-    }
+    CHECK(s.st.why == S2A_TURBO_WHY_RECHECK && s.st.released_ns == 0);
+    CHECK(sim_run(&s, 17.0, 4 * 29) == 0 && s.st.block == S2A_TURBO_BLOCK_BACKOFF);
+    CHECK(sim_first_on(&s, 17.0, 40) != 0);
+    held = 0; while (sim_tick(&s, 29.0)) { held++; if (held > 800) break; }
+    CHECK(held >= 236 && held <= 244);
     // 松开后安静超过 2 分钟再慢：保持时间回到 60 s
     CHECK(sim_run(&s, 29.0, 4 * 130) == 0);   // 130 s 正常
     CHECK(sim_first_on(&s, 17.0, 40) != 0);
@@ -162,12 +154,12 @@ static void test_auto_stays_while_slow(void) {
     struct sim s; sim_init(&s, S2A_TURBO_AUTO, PERIOD30);
     CHECK(sim_first_on(&s, 17.0, 40) != 0);
     // 带着锁频帧率从 17 提到 22（高 29%，「没有收益」自检通过），但仍低于目标的 90%（27）：
-    // 保持期满时窗口仍然慢——续期，不松开
-    CHECK(sim_run(&s, 22.0, 4 * 200) == 1);
+    // 90 s 时仍保持，满 120 s 上限时释放
+    CHECK(sim_run(&s, 22.0, 4 * 90) == 1);
     CHECK(s.st.bench == S2A_TURBO_BENCH_DONE);
-    // 之后正常了：再满一个保持期才松开
-    unsigned held = 0; while (sim_tick(&s, 30.0)) { held++; if (held > 400) break; }
-    CHECK(held >= 1 && held <= 244);
+    unsigned held = 0; while (sim_tick(&s, 22.0)) { held++; if (held > 200) break; }
+    CHECK(held >= 116 && held <= 124);
+    CHECK(s.st.why == S2A_TURBO_WHY_RECHECK);
 }
 
 static void test_auto_idle(void) {
@@ -444,7 +436,8 @@ static void test_no_gain(void) {
     CHECK(sim_run(&s, 22.0, 4 * 5) == 1 && s.st.post_n == 9 && s.st.bench == S2A_TURBO_BENCH_MEASURE);
     CHECK(sim_run(&s, 22.0, 4) == 1 && s.st.bench == S2A_TURBO_BENCH_DONE);
     // 确认有收益之后不再重复检验：之后帧率再回到 17 也不松（保持期满且仍慢 = 续期）
-    CHECK(sim_run(&s, 17.0, 4 * 200) == 1 && !s.st.latched);
+    CHECK(sim_run(&s, 17.0, 4 * 60) == 1 && !s.st.latched);
+    CHECK(sim_run(&s, 17.0, 4 * 50) == 0 && s.st.why == S2A_TURBO_WHY_RECHECK && !s.st.latched);
     // 慢窗口里「锁频前」的帧率就是对照基线：锁频前 12 帧、锁频后 12.5 帧（+4%）→ 没有收益；锁频后 12.7（+5.8%）→ 有
     sim_init(&s, S2A_TURBO_AUTO, PERIOD30); CHECK(sim_first_on(&s, 12.0, 40) == 13);
     s.frac = 0.05;
@@ -506,11 +499,12 @@ static void test_retarget_and_calm(void) {
     s.in.period_ns = 0;
     CHECK(!sim_tick(&s, 30) && s.st.nogain_backoff_ns == 60 * SEC);
     s.in.period_ns = PERIOD30;
-    CHECK(!sim_tick(&s, 30) && !s.st.nogain_until_ns && !s.st.nogain_backoff_ns);
+    CHECK(!sim_run(&s, 30, 8) && s.st.nogain_backoff_ns == 60 * SEC);
+    CHECK(!sim_run(&s, 30, 4) && !s.st.nogain_until_ns && !s.st.nogain_backoff_ns);
     CHECK(sim_run(&s, 21, 12));
     s.st.latched = 1;
     s.in.period_ns = 16666667;
-    CHECK(!sim_tick(&s, 30) && !s.st.pre_df && !s.st.post_df && s.st.latched);
+    CHECK(!sim_run(&s, 30, 12) && !s.st.pre_df && !s.st.post_df && s.st.latched);
     CHECK(!sim_run(&s, 20, 20) && s.st.latched);
 }
 
@@ -590,7 +584,29 @@ static void test_power_recheck(void) {
     CHECK(sim_run_gpu(&s, 20, 15 * MS, 16));
 }
 
+static void test_warm_and_retarget_debounce(void) {
+    struct sim s;
+    sim_init(&s, S2A_TURBO_AUTO, PERIOD30);
+    s.in.warm = 1;
+    CHECK(sim_first_on(&s, 17.0, 40) == 13);
+    unsigned held = 0;
+    while (sim_tick(&s, 22.0)) { held++; if (held > 400) break; }
+    CHECK(held >= 236 && held <= 244);
+    CHECK(s.st.why == S2A_TURBO_WHY_RECHECK && s.st.released_ns == 0);
+    CHECK(sim_run(&s, 17.0, 4 * 44) == 0 && s.st.block == S2A_TURBO_BLOCK_BACKOFF);
+    CHECK(sim_first_on(&s, 17.0, 40) != 0);
+
+    sim_init(&s, S2A_TURBO_AUTO, PERIOD30);
+    CHECK(sim_first_on(&s, 17.0, 40) == 13);
+    CHECK(sim_run(&s, 22.0, 20) == 1 && s.st.bench == S2A_TURBO_BENCH_MEASURE);
+    s.in.period_ns = 50 * MS;
+    CHECK(sim_run(&s, 22.0, 8) == 1 && s.st.bench == S2A_TURBO_BENCH_MEASURE);
+    s.in.period_ns = PERIOD30;
+    CHECK(sim_run(&s, 22.0, 32) == 1 && s.st.bench == S2A_TURBO_BENCH_DONE);
+}
+
 int main(void) {
+    test_warm_and_retarget_debounce();
     test_retarget_and_calm();
     test_hist();
     test_gates();
