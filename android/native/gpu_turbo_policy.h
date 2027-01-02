@@ -36,6 +36,11 @@ enum { S2A_TURBO_OFF = 0, S2A_TURBO_ALWAYS = 1, S2A_TURBO_AUTO = 2 };
 // 提频后仍有收益检查。提前恢复仅允许在主动释放后，保留最短休息和连续三窗的负载门槛。
 #define S2A_TURBO_PROBE_MIN_NS 5000000000ull
 #define S2A_TURBO_WARM_PROBE_MIN_NS 8000000000ull
+// 提前复测在收益确认前即因非 GPU 瓶颈退出时，拉长下一次复测等待而非整轮锁死：
+// 既防止每几秒反复开关，也允许冷却中后段负载突变为重 GPU 场景时提前恢复。
+#define S2A_TURBO_RETRY_PROBE_MIN_NS 18000000000ull
+#define S2A_TURBO_WARM_RETRY_PROBE_MIN_NS 28000000000ull
+
 #define S2A_TURBO_PROBE_FPS_PCT 80
 #define S2A_TURBO_PROBE_GPU_PCT 85
 #define S2A_TURBO_MAX_CONTINUOUS_NS 120000000000ull
@@ -212,9 +217,13 @@ static inline int s2a_turbo_lost_gain(struct s2a_turbo_state *st, const struct s
 
 static inline void s2a_turbo_cool(struct s2a_turbo_state *st, const struct s2a_turbo_in *in) {
     st->cool_until_ns = in->now_ns + (in->warm ? S2A_TURBO_WARM_COOL_NS : S2A_TURBO_COOL_NS);
-    // 提前试了一次又因非 GPU 瓶颈退出时完整休息，防止每几秒开关一次。
-    st->probe_at_ns = st->early_probe && st->why == S2A_TURBO_WHY_NOT_GPU ? 0 :
-        in->now_ns + (in->warm ? S2A_TURBO_WARM_PROBE_MIN_NS : S2A_TURBO_PROBE_MIN_NS);
+    // 提前试了一次又在收益确认前因非 GPU 瓶颈退出时，延迟更久再允许复核（防抖），
+    // 不整轮锁死 45 秒，以便中后段负载切回重 GPU 场景时能恢复。
+    const uint64_t wait_ns = st->early_probe && st->why == S2A_TURBO_WHY_NOT_GPU
+        ? (in->warm ? S2A_TURBO_WARM_RETRY_PROBE_MIN_NS : S2A_TURBO_RETRY_PROBE_MIN_NS)
+        : (in->warm ? S2A_TURBO_WARM_PROBE_MIN_NS : S2A_TURBO_PROBE_MIN_NS);
+    st->probe_at_ns = in->now_ns + wait_ns;
+    st->early_probe = 0;
 }
 
 // 用完整的低帧窗口复核。目标不同、后台恢复、漏采样或只有短促编译尖峰均不借用旧窗口。
@@ -394,6 +403,7 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
                 return 0;
             }
             st->bench = S2A_TURBO_BENCH_DONE;
+            st->early_probe = 0;   // 提前复测已证实有效，不再保留试用标记
             st->nogain_backoff_ns = st->nogain_until_ns = 0;   // 量出收益了：之前攒的暂缓清零
         }
     } else if (st->bench == S2A_TURBO_BENCH_DONE) {
