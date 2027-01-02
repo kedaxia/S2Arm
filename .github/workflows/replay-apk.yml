@@ -5,7 +5,7 @@ name: S2Arm replay performance APK
 
 on:
   push:
-    branches: [android/replay-perf3, android/replay-perf4, android/replay-perf5]
+    branches: [android/replay-perf3, android/replay-perf4, android/replay-perf5, android/replay-perf6]
     paths:
       - 'graphics/**'
       - 'android/**'
