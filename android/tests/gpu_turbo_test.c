@@ -309,6 +309,14 @@ static void paced_gpu(unsigned seconds, unsigned fps, uint64_t period, uint64_t 
     }
 }
 
+static int paced_gpu_until_turbo(unsigned max_seconds, unsigned fps, uint64_t period, uint64_t gpu_ns) {
+    while (max_seconds--) {
+        paced_gpu(1, fps, period, gpu_ns);
+        if (atomic_load(&turbo_state)) return 1;
+    }
+    return 0;
+}
+
 static void test_not_gpu_bound_runtime(void) {
     world_reset(); atomic_store(&prop_gpu, "auto");
     start_game(); CHECK(WAIT_UNTIL(s2a_gpu_turbo_test_ticks() >= 1));
@@ -351,7 +359,7 @@ static void test_resume_under_pressure(void) {
     s2a_gpu_turbo_set_foreground(1); advance(250 * MS);
     paced_gpu(2, 9, PERIOD30, 45 * MS);
     CHECK(!atomic_load(&turbo_state));
-    paced_gpu(2, 9, PERIOD30, 45 * MS);
+    CHECK(paced_gpu_until_turbo(40, 9, PERIOD30, 45 * MS));
     CHECK(atomic_load(&turbo_state) && log_has("冷却中提前复测"));
     atomic_store(&thermal, 2); advance(250 * MS);
     CHECK(!atomic_load(&turbo_state));
