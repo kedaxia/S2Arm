@@ -36,13 +36,13 @@ static int sm_env_stable(const struct sm_env *a, const struct sm_env *b) {
         && !a->lbusy && !b->lbusy && !(a->aseq & 1) && !nvn_dirty_tracking_unreliable() && rp_buf_reuse_ok();
 }
 // 按类开（nvk_draw_same_mask，缺省 31 = 全开）：位 0 顶点流、1 存储、2 常量待写回、3 贴图、4 动态。只管 1 档真短路：没开的类照走完整路径（判定与计数照常）；2 档比对全部类
-static int g_sm_mask = 31;
+static int g_sm_mask = NVK_DRAW_SAME_MASK_DEFAULT;
 // 同一笔里 same_list 判定时读到的那份（命中取第二次读）：紧接着的 same_open 拿它当开头快照，少读一次。
 //   它早于 same_open 现读，close 要与它相等才签发，只会更严；每笔开头（same_mode_tick）作废，没判定过的段照旧现读
 static struct sm_env g_sm_pre[3]; static uint8_t g_sm_pre_ok[3];
 static void same_mode_tick(void) {
     memset(g_sm_pre_ok, 0, sizeof g_sm_pre_ok);
-    if (g_sm_mode < 0 || !(++g_sm_k & 255)) { g_sm_mode = nvn_plat_flag("nvk_draw_same", NVK_DRAW_SAME_DEFAULT); g_sm_mask = nvn_plat_flag("nvk_draw_same_mask", 31) & 31; }
+    if (g_sm_mode < 0 || !(++g_sm_k & 255)) { g_sm_mode = nvn_plat_flag("nvk_draw_same", NVK_DRAW_SAME_DEFAULT); g_sm_mask = nvn_plat_flag("nvk_draw_same_mask", NVK_DRAW_SAME_MASK_DEFAULT) & 31; }
     if (rp_draw_same_force >= 0) g_sm_mode = rp_draw_same_force;   // 帧回放逐遍交替（rp_frec.inc nvk_frec_play_alt_same）：压过开关
     if (g_sm_mode < 0 || g_sm_mode > 2) g_sm_mode = 0;
 }
