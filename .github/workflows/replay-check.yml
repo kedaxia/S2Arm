@@ -4,11 +4,12 @@
 name: S2Arm replay checks
 on:
   push:
-    branches: [android/replay-perf3, android/replay-perf4, android/replay-perf5, android/replay-perf6]
+    branches: [android/replay-perf3, android/replay-perf4, android/replay-perf5, android/replay-perf6, android/replay-perf7]
     paths:
       - '.github/workflows/replay-check.yml'
       - 'graphics/nvn/**'
       - 'android/**'
+      - 'runtime/**'
 permissions:
   contents: read
 
@@ -20,6 +21,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: GPU 提频热态复测策略
+        run: |
+          cc -std=gnu11 -Wall -Wextra -Werror -I android/native -o "$RUNNER_TEMP/gpu-turbo-policy" android/tests/gpu_turbo_policy_test.c
+          "$RUNNER_TEMP/gpu-turbo-policy"
       - name: NVN replay and texture tests
         run: |
           make -f runtime/tests/mk/nvn_tex_core.mk BUILD="$RUNNER_TEMP" native-test-nvn_tex_core

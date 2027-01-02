@@ -522,6 +522,12 @@ static int sim_run_gpu(struct sim *s, double fps, uint64_t gpu_ns, unsigned tick
     return out;
 }
 
+// A long cooldown probe window can succeed and then release again for no gain.
+static int sim_run_gpu_seen_active(struct sim *s, double fps, uint64_t gpu_ns, unsigned ticks) {
+    for (unsigned i = 0; i < ticks; i++) if (sim_tick_gpu(s, fps, gpu_ns)) return 1;
+    return 0;
+}
+
 static void test_not_gpu_bound(void) {
     struct sim s;
     sim_init(&s, S2A_TURBO_AUTO, PERIOD30);
@@ -619,7 +625,8 @@ static void test_adaptive_cool(void) {
     struct sim s;
     for (int warm = 0; warm <= 1; ++warm) {
         reach_recheck(&s, warm);
-        CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * (warm ? 8 : 5) - 1));
+        const unsigned probe_seconds = (unsigned)((warm ? S2A_TURBO_WARM_PROBE_MIN_NS : S2A_TURBO_PROBE_MIN_NS) / SEC);
+        CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * probe_seconds - 1));
         CHECK(sim_tick_gpu(&s, 16, 35 * MS));
         CHECK(s.st.bench == S2A_TURBO_BENCH_SETTLE);
         CHECK(sim_run_gpu(&s, 24, 16 * MS, 4 * 15) && s.st.bench == S2A_TURBO_BENCH_DONE);
@@ -636,7 +643,8 @@ static void test_adaptive_cool(void) {
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 2));
     CHECK(!sim_run_gpu(&s, 16, 0, 4));
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 2));
-    CHECK(sim_run_gpu(&s, 16, 35 * MS, 4));
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 6));
+    CHECK(sim_run_gpu_seen_active(&s, 16, 35 * MS, 4 * 10));
     // 恢复后出图没改善，仍然执行原有无收益退避。
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 15));
     CHECK(s.st.why == S2A_TURBO_WHY_NO_GAIN && s.st.nogain_until_ns > s.in.now_ns);
@@ -649,7 +657,7 @@ static void test_adaptive_cool(void) {
     CHECK(!sim_run_gpu(&s, 0, 0, 4 * 11));
     s.in.foreground = 1;
     CHECK(!sim_run_gpu(&s, 9, 45 * MS, 12));
-    CHECK(sim_tick_gpu(&s, 9, 45 * MS));
+    CHECK(sim_run_gpu_seen_active(&s, 9, 45 * MS, 4 * 26));
 
     // 短暂切档期间的混合窗口不参与恢复判断。
     reach_recheck(&s, 1);
@@ -658,33 +666,35 @@ static void test_adaptive_cool(void) {
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4));
     s.in.period_ns = PERIOD30;
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 2));
-    CHECK(sim_run_gpu(&s, 16, 35 * MS, 4));
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 19));
+    CHECK(sim_run_gpu_seen_active(&s, 16, 35 * MS, 4 * 10));
 
     // “非 GPU”释放：如果重试后再度证实没收益，不能在同一轮里反复开关。
     sim_init(&s, S2A_TURBO_AUTO, PERIOD30); s.in.warm = 1;
     CHECK(sim_run_gpu(&s, 20, 28 * MS, 13));
     CHECK(!sim_run_gpu(&s, 20, 14 * MS, 4 * 5));
     CHECK(s.st.why == S2A_TURBO_WHY_NOT_GPU);
-    CHECK(sim_run_gpu(&s, 16, 35 * MS, 4 * 8));
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * (S2A_TURBO_WARM_RETRY_PROBE_MIN_NS / SEC - 1)));
+    CHECK(sim_run_gpu_seen_active(&s, 16, 35 * MS, 4 * 10));
     CHECK(!sim_run_gpu(&s, 16, 12 * MS, 4 * 5));
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 25));
     CHECK(sim_run_gpu(&s, 16, 35 * MS, 4 * 4));
 
-    // P0-1：提前复测经收益确认（BENCH_DONE）后清除试用标记；后续若因非 GPU 退出，仍享受 8s 提前复测。
+    // 提前复测经收益确认（BENCH_DONE）后清除试用标记；后续若因非 GPU 退出，仍走独立的 warm retry 间隔。
     reach_recheck(&s, 1);
-    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 8 - 1));
-    CHECK(sim_tick_gpu(&s, 16, 35 * MS));
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * (S2A_TURBO_WARM_PROBE_MIN_NS / SEC - 1)));
+    CHECK(sim_run_gpu_seen_active(&s, 16, 35 * MS, 4 * 10));
     CHECK(s.st.early_probe == 1);
     CHECK(sim_run_gpu(&s, 24, 16 * MS, 4 * 15) && s.st.bench == S2A_TURBO_BENCH_DONE);
     CHECK(s.st.early_probe == 0);
     CHECK(!sim_run_gpu(&s, 16, 12 * MS, 4 * 5));
     CHECK(s.st.why == S2A_TURBO_WHY_NOT_GPU);
-    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 8 - 1));
-    CHECK(sim_tick_gpu(&s, 16, 35 * MS));
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * (S2A_TURBO_WARM_RETRY_PROBE_MIN_NS / SEC - 1)));
+    CHECK(sim_run_gpu_seen_active(&s, 16, 35 * MS, 4 * 10));
 
     reach_recheck(&s, 1);
     sim_cap(&s, CAP0); s.avg_khz = CAP0;
-    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 10));
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 35));
     CHECK(s.st.block == S2A_TURBO_BLOCK_CEILING);
     reach_recheck(&s, 1);
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 7));

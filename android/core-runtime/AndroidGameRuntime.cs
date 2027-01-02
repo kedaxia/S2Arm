@@ -9,6 +9,7 @@ using S2A.Services;
 using S2Arm.Backends.Vulkan.Runtime;
 using S2Arm.Backends.Vulkan.Wsi;
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
@@ -555,6 +556,7 @@ namespace S2A.Android.Aot
 
         private static void StopGpu()
         {
+            long gpuShutdownStart = ShutdownStepStart("GPU 停止");
             // 拆线程 auto 接过的出图间隔回调先解挂（metrics 的留给 Cleanup 原样处理），收局后 SurfaceFlinger 不再回调旧运行时
             if (_gpu is { WantsFrameInterval: true })
                 Ryujinx.HLE.HOS.Services.SurfaceFlinger.S2AFramePacing.FrameIntervalChanged = _metrics != null ? _metrics.FrameInterval : null;
@@ -562,12 +564,16 @@ namespace S2A.Android.Aot
             {
                 if (_direct)
                 {
+                    long nativeStopStart = ShutdownStepStart("直连 Vulkan 会话停止");
                     int result = s2a_android_vk_session_stop();
+                    ShutdownStepEnd("直连 Vulkan 会话停止", nativeStopStart);
                     if (result != 0) throw new InvalidOperationException("Direct Vulkan resources remain live: " + result);
                 }
                 else if (_gpu != null)
                 {
+                    long genericStopStart = ShutdownStepStart("通用 Vulkan 设备停止");
                     _gpu.Stop();
+                    ShutdownStepEnd("通用 Vulkan 设备停止", genericStopStart);
                     S2AFrameTrace.Disable();
                     if (!Ryujinx.Common.S2ACompileEvents.EndSession())
                         Console.Error.WriteLine("【红】compile-events 未完整收尾，编译证据未证");
@@ -582,14 +588,23 @@ namespace S2A.Android.Aot
             // direct：先让 HLE/guest 停下来，再按契约 request_stop → owner 控制轮询 → destroy 收掉 native 会话。
             if (_directSession != null)
             {
+                long requestStopStart = ShutdownStepStart("直连会话请求停止");
                 int stop = _directSession.RequestStop();
+                ShutdownStepEnd("直连会话请求停止", requestStopStart);
                 // F4.4：owner 循环是 provider.poll 的唯一调用者，必须带预算收尾。退出不了（例如驱动
                 // 调用卡住）就不能销毁它仍可能进入的 native context：保留上下文/设备，如实报红。
+                long ownerStopStart = ShutdownStepStart("直连 owner 循环停止");
                 bool ownerStopped = _directOwner == null || _directOwner.Stop(DirectOwnerLoop.DefaultStopBudgetMs);
+                ShutdownStepEnd("直连 owner 循环停止", ownerStopStart);
                 // Stop 失败（Retirement/Driver/…）不解散 native 会话：请求 native 保留上下文/device，
                 // 进程退出回收。只有 Stop 明确成功且 owner 循环确实退出，才允许 Destroy。
                 int destroy = DirectAbi.Stopped;
-                if (stop == DirectAbi.Ok && ownerStopped) destroy = _directSession.Destroy();
+                if (stop == DirectAbi.Ok && ownerStopped)
+                {
+                    long destroyStart = ShutdownStepStart("直连 Vulkan 资源销毁");
+                    destroy = _directSession.Destroy();
+                    ShutdownStepEnd("直连 Vulkan 资源销毁", destroyStart);
+                }
                 long slices = _directOwner?.Slices ?? 0;
                 long pending = _directOwner?.PendingSlices ?? 0;
                 Console.Error.WriteLine(
@@ -608,6 +623,19 @@ namespace S2A.Android.Aot
                 _directOwner = null;
                 _directSession = null;
             }
+            ShutdownStepEnd("GPU 停止", gpuShutdownStart);
+        }
+
+        private static long ShutdownStepStart(string stage)
+        {
+            Console.Error.WriteLine($"[s2a] 收局托管：{stage} 开始");
+            return Stopwatch.GetTimestamp();
+        }
+
+        private static void ShutdownStepEnd(string stage, long started)
+        {
+            double elapsedMs = (Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency;
+            Console.Error.WriteLine($"[s2a] 收局托管：{stage} 完成，用时 {elapsedMs:F1} ms");
         }
 
         private static void ShutdownFromNative()
@@ -630,18 +658,28 @@ namespace S2A.Android.Aot
                 if (_cleanupDone) return;
                 try
                 {
+                    long requestStart = ShutdownStepStart("服务取消请求");
                     Ryujinx.Common.S2AShutdown.Request();
+                    ShutdownStepEnd("服务取消请求", requestStart);
+                    long inputStart = ShutdownStepStart("输入线程停止");
                     InputPump.Stop();
+                    ShutdownStepEnd("输入线程停止", inputStart);
                     StopGpu(); // If this cannot quiesce, keep HLE memory and owner alive. generic 逐帧帧时间在 StopGpu 里转储
                     if (_metrics != null)
                     {
                         Ryujinx.HLE.HOS.Services.SurfaceFlinger.S2AFramePacing.FrameIntervalChanged = null;
+                        long metricsStart = ShutdownStepStart("帧率指标停止");
                         _metrics.Dispose();
+                        ShutdownStepEnd("帧率指标停止", metricsStart);
                     }
                     // 原生停机已 park Horizon 服务线程，其入口走不到 AudioUserIpcServer.Shutdown。
                     // 先停并 Join 音频 worker，再让 Switch.Dispose 关闭驱动的 pause event。
+                    long audioStart = ShutdownStepStart("音频线程停止");
                     Host.DisposeAudioForShutdown();
+                    ShutdownStepEnd("音频线程停止", audioStart);
+                    long deviceStart = ShutdownStepStart("Horizon 设备释放");
                     Host.Device?.Dispose();
+                    ShutdownStepEnd("Horizon 设备释放", deviceStart);
                     _cleanupDone = true;
                 }
                 catch (Exception error)

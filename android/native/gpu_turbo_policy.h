@@ -33,9 +33,10 @@ enum { S2A_TURBO_OFF = 0, S2A_TURBO_ALWAYS = 1, S2A_TURBO_AUTO = 2 };
 #define S2A_TURBO_NOT_GPU_ACTIVE_PERMILLE 500              // 锁频中仍掉帧且 GPU 均耗时 < 实际帧时的 50% = 瓶颈不在 GPU
 #define S2A_TURBO_COOL_NS 30000000000ull   // 自动档释放后的冷却，独立于游戏切档和短暂失焦
 #define S2A_TURBO_WARM_COOL_NS 45000000000ull
-// 提频后仍有收益检查。提前恢复仅允许在主动释放后，保留最短休息和连续三窗的负载门槛。
+// 提频后仍有收益检查。热等级 1 将提前复测放到 30 秒，减少 60 秒提频释放后很快再次提频的占空比。
+// 提前恢复仅允许在主动释放后，且仍需满足连续三窗的负载门槛。
 #define S2A_TURBO_PROBE_MIN_NS 5000000000ull
-#define S2A_TURBO_WARM_PROBE_MIN_NS 8000000000ull
+#define S2A_TURBO_WARM_PROBE_MIN_NS 30000000000ull
 // 提前复测在收益确认前即因非 GPU 瓶颈退出时，拉长下一次复测等待而非整轮锁死：
 // 既防止每几秒反复开关，也允许冷却中后段负载突变为重 GPU 场景时提前恢复。
 #define S2A_TURBO_RETRY_PROBE_MIN_NS 18000000000ull
