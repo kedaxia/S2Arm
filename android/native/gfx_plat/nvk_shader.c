@@ -6541,5 +6541,13 @@ void nvk_shader_driver_cache_saved(uint64_t epoch, uint64_t generation,
     }
 }
 
+static void lp_warm_flush_driver_cache(void) {
+#ifdef __ANDROID__
+    // 取快照和建管线共享驱动内部同步。实测局中取数超过 1 秒，Android 默认等 onStop 或收局落盘。
+    if (!nvn_plat_flag("nvk_plc_warm_save", 0)) return;
+#endif
+    nvn_gpu_vk_pipe_cache_flush(now_ns() + 250000000ull);
+}
+
 #include "nvk_gfx_canon_warm.inc"
 #include "nvk_gpl_warm.inc"

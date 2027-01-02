@@ -83,7 +83,7 @@ enum { NVN_PLAT_LOG_INFO, NVN_PLAT_LOG_WARN, NVN_PLAT_LOG_RED };
 #define depth_clip_cap() test_dcc
 static int supported = 1;
 #define nvn_gpu_vk_gfx_warm_supported() supported
-#define nvn_gpu_vk_pipe_cache_flush(ns) ((void)0)
+static void lp_warm_flush_driver_cache(void) {}
 static uint64_t clock_ns = 1;
 #define now_ns() clock_ns
 #define S2A_LIBPACK_ROOT_OPEN 1

@@ -33,6 +33,9 @@
 #include "nvn_host_wait_lock.h"   // 取提交锁：争用时登记安全等待，先放锁再撤销登记（xq_lock）
 #include "nvn_gpu_busy.h"   // GPU 忙累计：拿到第一笔逐帧读数之前 s2a_gpu_busy_ms 报 -1（没有读数）
 #include "nvn_wide.h"        // 宽画布（安卓直连）：宽屏开时把 1920 宽的 16:9 画布放到屏幕宽；没开时每条规则原样返回
+#ifdef __ANDROID__
+#include "nvn_plat.h"
+#endif
 #include <dlfcn.h>
 #include "../../../../runtime/include/s2a_lowva.h"   // #1143：安卓的虚拟池预留记进低区账（vpool_lv）
 #include <mach/mach_time.h>
@@ -1437,6 +1440,16 @@ static void prog_pin_release(uint64_t serial, const void *owner) {
 static _Atomic int g_src_diag_budget = 24;
 static void src_diag(const char *when, int slot, int stage, const uint8_t key[8], const void *data,
                      uint32_t ncode, const void *ctl, uint32_t nctl, int key_ok) {
+#ifdef __ANDROID__
+    // 完整源扫描只在诊断局开启。正常的源捕获和首用编译由调用方独立执行。
+    static _Atomic int enabled = -1;
+    int on = atomic_load_explicit(&enabled, memory_order_relaxed);
+    if (on < 0) {
+        on = nvn_plat_flag("nvk_src_diag", 0) != 0;
+        atomic_store_explicit(&enabled, on, memory_order_relaxed);
+    }
+    if (!on) return;
+#endif
     void *mb = NULL; uint64_t mo = 0;
     int mapped = (data && ncode) ? nvn_be_addr((uint64_t)(uintptr_t)data, ncode, &mb, &mo) : 0;
     int ctl_ok = ctl && (uintptr_t)ctl < (1ull << 47) && nctl >= 4;
@@ -5571,6 +5584,14 @@ presented:
      }   // GPU time is taken 8 frames late (already completed)
         { lf_rec *r = &g_lf[(f - 8) % LFN];   // long-frame log (on by default, DM_LONGFRAME=0 turns it off): a line is printed only when the whole frame > 20 ms or GPU > 16.7 ms, and it is clearly above recent conditions
           static int on = -1; if (on < 0) { const char *e = getenv("DM_LONGFRAME"); on = !(e && !strcmp(e, "0")); }
+#ifdef __ANDROID__
+          // 独立的慢帧汇总继续记录。默认只为明显的大卡顿生成这份完整拆账。
+          static int detail_ms = -1;
+          if (detail_ms < 0) {
+              const int configured = nvn_plat_flag("nvk_longframe_min_ms", 250);
+              detail_ms = configured < 0 ? 250 : configured;
+          }
+#endif
           // "Long" is relative to recent conditions: when running steadily at 30 fps (menus / windowless host) or under sustained overload, every frame is > 20 ms; those are not long frames and must not flood the log - a frame has to be 40% above the sliding mean of the last 16 frames to count
 #if defined(__ANDROID__) || defined(__OHOS__)
           extern int s2a_idle_is_active(void) __attribute__((weak));   // 只有安卓带 idle_pace.c；苹果宿主不链它，弱引用在 Mach-O 上会变成未定义符号
@@ -5580,7 +5601,11 @@ presented:
 #endif
           static double ef = 16.7, eg = 8; int lf = !idle_paced && r->fr > 20.0 && r->fr > 1.4 * ef, lg = !idle_paced && g > 16.7 && g > 1.3 * eg;
           if (!idle_paced && r->f == f - 8) { ef += ((r->fr < 3 * ef ? r->fr : 3 * ef) - ef) / 16; eg += ((g < 3 * eg ? g : 3 * eg) - eg) / 16; }
-          if (on && r->f == f - 8 && f - 8 > 0 && (lf || lg)) { char b[3072], spl[200] = "";
+          if (on && r->f == f - 8 && f - 8 > 0 && (lf || lg)
+#ifdef __ANDROID__
+              && (r->fr >= detail_ms || g >= detail_ms)
+#endif
+              ) { char b[3072], spl[200] = "";
               const double sps = r->sp_ms[0] + r->sp_ms[1] + r->sp_ms[2] + r->sp_ms[3];
               if (sps > 0) snprintf(spl, sizeof spl, "; submit split: programs %.1f ms, gfx pipelines %.1f ms, compute pipelines %.1f ms, waiting %.1f ms, other %.1f ms",
                                     r->sp_ms[0], r->sp_ms[1], r->sp_ms[2], r->sp_ms[3], r->sw_ms - sps);

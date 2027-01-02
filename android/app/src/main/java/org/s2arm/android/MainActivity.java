@@ -1045,6 +1045,14 @@ public class MainActivity extends Activity
         if (padFeedback != null) padFeedback.pause();
         super.onPause();
     }
+
+    @Override protected void onStop() {
+        super.onStop();
+        // onPause 也可能只是短暂失焦。等 Activity 停止，降低取缓存和游戏恢复出图撞在一起的概率。
+        if (gameMode && runtimeLoaded && host != 0 && !gameStopping)
+            NativeBridge.saveBackgroundPipelineCache();
+    }
+
     // #48 P8：PowerStateSampler 的出口（只在 onResume 之后跑，库被拒时 powerState 不会启动；这里再守一次）
     private void reportPowerState(int thermal, boolean save) {
         if (!runtimeLoaded) return;

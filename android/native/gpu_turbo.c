@@ -300,6 +300,9 @@ static void *gpu_turbo_main(void *arg) {
 #endif
     struct s2a_turbo_state state;
     s2a_turbo_reset_all(&state);
+    char adaptive_recheck[TURBO_PROP_MAX];
+    const int fixed_warm_recheck = prop_get("debug.s2a.gputurbo_adaptive_recheck", adaptive_recheck) > 0 &&
+        !strcmp(adaptive_recheck, "0");
     struct gq_src gq = {0};
     int active = 0, unavailable = 0, kick = atomic_load(&g_kick);
     uint64_t next_tick = 0, next_stat = 0, stat_ns = 0;
@@ -326,6 +329,7 @@ static void *gpu_turbo_main(void *arg) {
                 .mode = unavailable ? S2A_TURBO_OFF : read_gpu_mode(),
                 .power_limited = therm >= 2 || dm_low_power_now(),
                 .warm = therm == 1,
+                .fixed_warm_recheck = fixed_warm_recheck,
                 .foreground = !idle_now && atomic_load(&g_fg), .surface = atomic_load(&g_surface), .stopped = atomic_load(&g_stop),
                 .fq_work = gq.work, .fq_time = gq.time, .max_khz = gq.max_khz,
                 .gpu_work_ns = atomic_load_explicit(&g_gpu_work_ns, memory_order_relaxed),
@@ -352,9 +356,10 @@ static void *gpu_turbo_main(void *arg) {
                     }
                 } else if (state.why == S2A_TURBO_WHY_NOT_GPU || state.why == S2A_TURBO_WHY_RECHECK) {
                     if (state.probe_at_ns > now) {
-                        snprintf(text, sizeof text, "GPU 锁频关 原因=%s，冷却最长 %u 秒，%u 秒后复核负载",
+                        snprintf(text, sizeof text, "GPU 锁频关 原因=%s，冷却最长 %u 秒，%u 秒后复核负载%s",
                                  why_text(state.why), (unsigned)((state.cool_until_ns - now) / 1000000000ull),
-                                 (unsigned)((state.probe_at_ns - now) / 1000000000ull));
+                                 (unsigned)((state.probe_at_ns - now) / 1000000000ull),
+                                 state.warm_heavy_probe_at_ns ? "，持续重度 GPU 瓶颈可在 12 秒后提前复核" : "");
                     } else {
                         snprintf(text, sizeof text, "GPU 锁频关 原因=%s，冷却最长 %u 秒，本轮不提前恢复",
                                  why_text(state.why), (unsigned)((state.cool_until_ns - now) / 1000000000ull));

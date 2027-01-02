@@ -4,7 +4,7 @@
 name: S2Arm replay checks
 on:
   push:
-    branches: [android/replay-perf3, android/replay-perf4, android/replay-perf5, android/replay-perf6, android/replay-perf7]
+    branches: [android/replay-perf3, android/replay-perf4, android/replay-perf5, android/replay-perf6, android/replay-perf7, android/replay-perf8]
     paths:
       - '.github/workflows/replay-check.yml'
       - 'graphics/nvn/**'

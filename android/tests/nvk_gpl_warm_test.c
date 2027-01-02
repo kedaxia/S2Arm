@@ -189,7 +189,7 @@ int nvn_gpu_vk_pipe_cache_status(struct nvk_driver_cache_status *out, int measur
     }
     return 1;
 }
-void nvn_gpu_vk_pipe_cache_flush(uint64_t dl) { (void)dl; }
+static void lp_warm_flush_driver_cache(void) {}
 
 static _Atomic int g_warm_all_hit;
 static _Atomic int g_warm_compile_sleep_us;

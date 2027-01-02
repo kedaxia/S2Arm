@@ -1000,7 +1000,7 @@ void nvk_gfx_warm_persist(struct nvk_gfx_warm_plan *p) {
     if (!p || !p->complete || !p->mark_dir[0] || canon_stopping(p)) return;
     if (!p->requested) {
         p->requested = 1;
-        nvn_gpu_vk_pipe_cache_flush(now_ns() + 250000000ull);
+        lp_warm_flush_driver_cache();
     }
     if (canon_stopping(p)) return;
     const int stored = lp_warm_mark_store(p->mark_dir, p->mark, p->before.epoch, p->generation);

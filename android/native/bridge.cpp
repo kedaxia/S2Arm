@@ -1502,16 +1502,18 @@ extern "C" void nvn_vk_stage_foreground(int visible);
 // 弱声明放在条件编译外：退后台写出是出货路径，所有目标都要编得过；没链 nvk 后端的目标（诊断目标）这里是空指针、不叫。
 extern "C" int nvn_gpu_vk_pipe_cache_background(void) __attribute__((weak));   // nvn/backend_vulkan.c
 extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_saveBackgroundPipelineCache(JNIEnv *, jclass) {
+    if (nvn_gpu_vk_pipe_cache_background && nvn_gpu_vk_pipe_cache_background())
+        __android_log_print(ANDROID_LOG_INFO, "S2Arm", "nvk gpu: Activity 已停止，派发驱动管线缓存写者");
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_setForeground(JNIEnv *, jclass, jlong handle, jboolean foreground) {
     if (!handle) return;
     AndroidHost *host = get(handle);
 #if defined(S2A_ANDROID_GAME_RUNTIME) && defined(S2A_ANDROID_DEBUG_ENV) && defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
     nvn_vk_stage_foreground(foreground != JNI_FALSE);
 #endif
-    // 退后台叫一次驱动管线缓存局中写出（不等）：玩家划掉前几乎总先切后台，划掉 / 被系统杀没有停局收尾写，
-    //   本局还没写出的那批管线就丢了（后端自己只在建管线那一刻判补写）；增量模式的段合并也只能在这里做（停局走不到）。整份与增量模式的取数据与写盘都在后台线程。
-    if (!foreground && nvn_gpu_vk_pipe_cache_background && nvn_gpu_vk_pipe_cache_background())
-        __android_log_print(ANDROID_LOG_INFO, "S2Arm", "nvk gpu: 退后台：驱动管线缓存派写者（本局新管线 / 段复核 / 段合并有待做的）");
     s2a_aaudio_set_foreground(foreground != JNI_FALSE);
     s2a_capacity_foreground(foreground != JNI_FALSE);
     s2a_adpf_set_foreground(foreground != JNI_FALSE);

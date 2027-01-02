@@ -937,7 +937,7 @@ void nvk_gpl_warm_persist(void) {
     const uint64_t generation = p->generation;
     pthread_mutex_unlock(&g_gplw_mu);
 
-    if (do_flush) nvn_gpu_vk_pipe_cache_flush(now_ns() + 250000000ull);
+    if (do_flush) lp_warm_flush_driver_cache();
     const int stored = lp_warm_mark_store(dir, mark, epoch, generation);
     if (!stored) return;
     pthread_mutex_lock(&g_gplw_mu);

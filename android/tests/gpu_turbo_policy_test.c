@@ -613,9 +613,10 @@ static void test_warm_and_retarget_debounce(void) {
 
 
 // 直接走策略的真实入口与退出条件。先让提频确实带来收益，再观察释放后的每一秒。
-static void reach_recheck(struct sim *s, int warm) {
+static void reach_recheck(struct sim *s, int warm, int fixed) {
     sim_init(s, S2A_TURBO_AUTO, PERIOD30);
     s->in.warm = warm;
+    s->in.fixed_warm_recheck = fixed;
     CHECK(sim_run_gpu(s, 20, 28 * MS, 13));
     CHECK(!sim_run_gpu(s, 24, 16 * MS, 4 * (warm ? 60 : 120)));
     CHECK(s->st.why == S2A_TURBO_WHY_RECHECK);
@@ -624,7 +625,7 @@ static void reach_recheck(struct sim *s, int warm) {
 static void test_adaptive_cool(void) {
     struct sim s;
     for (int warm = 0; warm <= 1; ++warm) {
-        reach_recheck(&s, warm);
+        reach_recheck(&s, warm, 1);
         const unsigned probe_seconds = (unsigned)((warm ? S2A_TURBO_WARM_PROBE_MIN_NS : S2A_TURBO_PROBE_MIN_NS) / SEC);
         CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * probe_seconds - 1));
         CHECK(sim_tick_gpu(&s, 16, 35 * MS));
@@ -637,7 +638,7 @@ static void test_adaptive_cool(void) {
         CHECK(sim_run_gpu(&s, 16, 35 * MS, 4 * 2));
     }
     // 未达标但不算明显掉帧、CPU 瓶颈、缺样本均不得提前重试。单个尖峰也不算连续。
-    reach_recheck(&s, 1);
+    reach_recheck(&s, 1, 1);
     CHECK(!sim_run_gpu(&s, 25, 35 * MS, 4 * 10));
     CHECK(!sim_run_gpu(&s, 16, 12 * MS, 4 * 8));
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 2));
@@ -651,7 +652,7 @@ static void test_adaptive_cool(void) {
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 50));
 
     // 短时掉帧、随后切到后台。回来从三份新窗口判断，不沿用离开前的样本。
-    reach_recheck(&s, 1);
+    reach_recheck(&s, 1, 1);
     CHECK(!sim_run_gpu(&s, 14, 38 * MS, 4 * 2));
     s.in.foreground = 0;
     CHECK(!sim_run_gpu(&s, 0, 0, 4 * 11));
@@ -660,7 +661,7 @@ static void test_adaptive_cool(void) {
     CHECK(sim_run_gpu_seen_active(&s, 9, 45 * MS, 4 * 26));
 
     // 短暂切档期间的混合窗口不参与恢复判断。
-    reach_recheck(&s, 1);
+    reach_recheck(&s, 1, 1);
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 7));
     s.in.period_ns = 50 * MS;
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4));
@@ -681,7 +682,7 @@ static void test_adaptive_cool(void) {
     CHECK(sim_run_gpu(&s, 16, 35 * MS, 4 * 4));
 
     // 提前复测经收益确认（BENCH_DONE）后清除试用标记；后续若因非 GPU 退出，仍走独立的 warm retry 间隔。
-    reach_recheck(&s, 1);
+    reach_recheck(&s, 1, 1);
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * (S2A_TURBO_WARM_PROBE_MIN_NS / SEC - 1)));
     CHECK(sim_run_gpu_seen_active(&s, 16, 35 * MS, 4 * 10));
     CHECK(s.st.early_probe == 1);
@@ -692,18 +693,44 @@ static void test_adaptive_cool(void) {
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * (S2A_TURBO_WARM_RETRY_PROBE_MIN_NS / SEC - 1)));
     CHECK(sim_run_gpu_seen_active(&s, 16, 35 * MS, 4 * 10));
 
-    reach_recheck(&s, 1);
+    reach_recheck(&s, 1, 1);
     sim_cap(&s, CAP0); s.avg_khz = CAP0;
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 35));
     CHECK(s.st.block == S2A_TURBO_BLOCK_CEILING);
-    reach_recheck(&s, 1);
+    reach_recheck(&s, 1, 1);
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 7));
     s.in.period_ns = 50 * MS;
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 4));
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 4));
 }
 
+static void test_warm_recheck_under_heavy_gpu_load(void) {
+    struct sim s;
+    reach_recheck(&s, 1, 0);
+    CHECK(!sim_run_gpu(&s, 15, 35 * MS, 4 * 12 - 1));
+    CHECK(sim_tick_gpu(&s, 15, 35 * MS));
+    CHECK(s.st.early_probe && s.st.bench == S2A_TURBO_BENCH_SETTLE);
+
+    // A low frame rate alone, or a single expensive GPU window, cannot shorten the cooldown.
+    reach_recheck(&s, 1, 0);
+    CHECK(!sim_run_gpu(&s, 15, 16 * MS, 4 * 15));
+    CHECK(!sim_run_gpu(&s, 15, 35 * MS, 4));
+    CHECK(!sim_run_gpu(&s, 15, 16 * MS, 4 * 5));
+
+    // Moderate GPU pressure in the default mode still waits 30 seconds.
+    reach_recheck(&s, 1, 0);
+    CHECK(!sim_run_gpu(&s, 20, 35 * MS, 4 * 30 - 1));
+    CHECK(sim_tick_gpu(&s, 20, 35 * MS));
+
+    // System thermal protection keeps its own deadline.
+    s.in.power_limited = 1;
+    CHECK(!sim_tick_gpu(&s, 15, 35 * MS));
+    s.in.power_limited = 0;
+    CHECK(!sim_run_gpu(&s, 15, 35 * MS, 4 * 29));
+}
+
 int main(void) {
+    test_warm_recheck_under_heavy_gpu_load();
     test_adaptive_cool();
     test_warm_and_retarget_debounce();
     test_retarget_and_calm();

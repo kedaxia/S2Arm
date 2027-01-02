@@ -33,10 +33,12 @@ enum { S2A_TURBO_OFF = 0, S2A_TURBO_ALWAYS = 1, S2A_TURBO_AUTO = 2 };
 #define S2A_TURBO_NOT_GPU_ACTIVE_PERMILLE 500              // 锁频中仍掉帧且 GPU 均耗时 < 实际帧时的 50% = 瓶颈不在 GPU
 #define S2A_TURBO_COOL_NS 30000000000ull   // 自动档释放后的冷却，独立于游戏切档和短暂失焦
 #define S2A_TURBO_WARM_COOL_NS 45000000000ull
-// 提频后仍有收益检查。热等级 1 将提前复测放到 30 秒，减少 60 秒提频释放后很快再次提频的占空比。
-// 提前恢复仅允许在主动释放后，且仍需满足连续三窗的负载门槛。
+// 热等级 1 的常规复测仍等 30 秒。周期释放后，若连续三窗严重掉帧且 GPU 已用满帧预算，
+// 允许在 12 秒后复测。系统热保护和无收益退避不进入这条路径。
 #define S2A_TURBO_PROBE_MIN_NS 5000000000ull
 #define S2A_TURBO_WARM_PROBE_MIN_NS 30000000000ull
+#define S2A_TURBO_WARM_HEAVY_PROBE_NS 12000000000ull
+#define S2A_TURBO_WARM_HEAVY_FPS_PCT 60
 // 提前复测在收益确认前即因非 GPU 瓶颈退出时，拉长下一次复测等待而非整轮锁死：
 // 既防止每几秒反复开关，也允许冷却中后段负载突变为重 GPU 场景时提前恢复。
 #define S2A_TURBO_RETRY_PROBE_MIN_NS 18000000000ull
@@ -63,7 +65,7 @@ struct s2a_turbo_in {
     int mode;              // S2A_TURBO_*
     int foreground, surface, stopped;
     int power_limited;   // 系统热状态严重或省电模式开启
-    int warm;
+    int warm, fixed_warm_recheck;
     // GPU的实际频率：「频率(kHz) × 时间」与「时间」两个累计量（只增，时间单位任意但两者一致）；
     // 窗口内的均频 = Δ频率时间 / Δ时间。读不到时两者都不动（Δ时间 = 0 = 这个窗口没有读数）。
     uint64_t fq_work, fq_time;
@@ -104,6 +106,7 @@ struct s2a_turbo_state {
     int not_gpu_run;
     uint64_t cool_until_ns;
     uint64_t probe_at_ns;  // 0 = 不允许提前试（含热保护和上一次提前试失败）
+    uint64_t warm_heavy_probe_at_ns;  // 仅热等级 1 的周期释放允许重负载复测
     int early_probe;       // 当前提频由冷却期间的持续掉帧触发
     uint64_t low_frames[S2A_TURBO_NOT_GPU_WINDOWS], low_ns[S2A_TURBO_NOT_GPU_WINDOWS];
     // 锁频期间
@@ -122,10 +125,11 @@ static inline void s2a_turbo_reset_all(struct s2a_turbo_state *st) { memset(st, 
 static inline void s2a_turbo_reset_run(struct s2a_turbo_state *st) {
     const int latched = st->latched;
     const uint64_t target = st->target_ns, cool = st->cool_until_ns;
-    const uint64_t probe = st->probe_at_ns;
+    const uint64_t probe = st->probe_at_ns, warm_heavy_probe = st->warm_heavy_probe_at_ns;
     const uint64_t until = st->nogain_until_ns, backoff = st->nogain_backoff_ns;
     memset(st, 0, sizeof *st);
     st->target_ns = target; st->cool_until_ns = cool; st->probe_at_ns = probe;
+    st->warm_heavy_probe_at_ns = warm_heavy_probe;
     st->latched = latched; st->nogain_until_ns = until; st->nogain_backoff_ns = backoff;
 }
 
@@ -224,17 +228,23 @@ static inline void s2a_turbo_cool(struct s2a_turbo_state *st, const struct s2a_t
         ? (in->warm ? S2A_TURBO_WARM_RETRY_PROBE_MIN_NS : S2A_TURBO_RETRY_PROBE_MIN_NS)
         : (in->warm ? S2A_TURBO_WARM_PROBE_MIN_NS : S2A_TURBO_PROBE_MIN_NS);
     st->probe_at_ns = in->now_ns + wait_ns;
+    st->warm_heavy_probe_at_ns = in->warm && !in->fixed_warm_recheck && st->why == S2A_TURBO_WHY_RECHECK
+        ? in->now_ns + S2A_TURBO_WARM_HEAVY_PROBE_NS : 0;
     st->early_probe = 0;
 }
 
 // 用完整的低帧窗口复核。目标不同、后台恢复、漏采样或只有短促编译尖峰均不借用旧窗口。
-static inline int s2a_turbo_probe_ready(const struct s2a_turbo_state *st, uint64_t now) {
-    if (!st->probe_at_ns || now < st->probe_at_ns || st->ring_n != S2A_TURBO_ENTER_WINDOWS) return 0;
+static inline int s2a_turbo_probe_ready(const struct s2a_turbo_state *st, uint64_t now, int warm) {
+    if (!st->probe_at_ns || st->ring_n != S2A_TURBO_ENTER_WINDOWS) return 0;
+    const int heavy = now < st->probe_at_ns;
+    if (heavy && (!warm || !st->warm_heavy_probe_at_ns || now < st->warm_heavy_probe_at_ns)) return 0;
+    const unsigned fps_pct = heavy ? S2A_TURBO_WARM_HEAVY_FPS_PCT : S2A_TURBO_PROBE_FPS_PCT;
+    const unsigned gpu_pct = heavy ? 100 : S2A_TURBO_PROBE_GPU_PCT;
     for (int i = 0; i < st->ring_n; i++) {
         const struct s2a_turbo_win *w = &st->ring[i];
         if (!w->df || w->dt > S2A_TURBO_WINDOW_NS + S2A_TURBO_TICK_NS || w->gn < 3 ||
-            w->df * st->target_ns * 100 >= w->dt * S2A_TURBO_PROBE_FPS_PCT ||
-            w->gw / w->gn < st->target_ns * S2A_TURBO_PROBE_GPU_PCT / 100) return 0;
+            w->df * st->target_ns * 100 >= w->dt * fps_pct ||
+            w->gw / w->gn < st->target_ns * gpu_pct / 100) return 0;
     }
     return 1;
 }
@@ -261,6 +271,7 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
         const int was = st->active;
         s2a_turbo_reset_run(st);
         st->probe_at_ns = 0;   // 严重热状态和系统省电的恢复不走提前路径
+        st->warm_heavy_probe_at_ns = 0;
         st->cool_until_ns = in->now_ns + S2A_TURBO_COOL_NS;
         if (was) st->why = S2A_TURBO_WHY_POWER;
         return 0;
@@ -324,7 +335,7 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
         w.gw = in->gpu_work_ns - st->win_gw; w.gn = in->gpu_samples - st->win_gn;
     }
     const int same_request = st->win_changes == in->changes;
-    if (!st->active && st->pending_target_run && in->now_ns < st->cool_until_ns) {
+    if (!st->active && (!same_request || st->pending_target_run) && in->now_ns < st->cool_until_ns) {
         // 尚未确认的切档不能帮忙凑足提前恢复条件。
         st->ring_n = st->late_run = 0;
         s2a_turbo_open_window(st, in);
@@ -338,7 +349,7 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
         if (st->late_run < S2A_TURBO_ENTER_WINDOWS) { st->block = S2A_TURBO_BLOCK_NONE; return 0; }
         if (st->latched) { st->block = S2A_TURBO_BLOCK_LATCHED; return 0; }
         const int cooling = in->now_ns < st->cool_until_ns;
-        if (in->now_ns < st->nogain_until_ns || (cooling && !s2a_turbo_probe_ready(st, in->now_ns))) {
+        if (in->now_ns < st->nogain_until_ns || (cooling && !s2a_turbo_probe_ready(st, in->now_ns, in->warm))) {
             st->block = S2A_TURBO_BLOCK_BACKOFF;
             return 0;
         }
@@ -355,6 +366,7 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
         st->block = S2A_TURBO_BLOCK_NONE;
         st->early_probe = cooling;
         st->probe_at_ns = 0;   // 消耗本轮唯一一次提前复测机会
+        st->warm_heavy_probe_at_ns = 0;
         const uint64_t doubled = st->prev_hold_ns * 2 > S2A_TURBO_HOLD_MAX_NS ? S2A_TURBO_HOLD_MAX_NS : st->prev_hold_ns * 2;
         st->hold_ns = !in->warm && st->released_ns && in->now_ns - st->released_ns <= S2A_TURBO_REARM_NS && doubled > S2A_TURBO_HOLD_MIN_NS
             ? doubled : S2A_TURBO_HOLD_MIN_NS;

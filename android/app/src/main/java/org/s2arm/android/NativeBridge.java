@@ -194,6 +194,7 @@ final class NativeBridge {
                                        int left, int top, int right, int bottom, float refreshHz);
     /** Foreground state for the render thread; never waits. */
     static native void setForeground(long host, boolean foreground);
+    static native void saveBackgroundPipelineCache();
     /** Focus/lifecycle gate; the native owner thread applies stream changes. */
     static native void setAudioOutputAllowed(boolean allowed);
     /** 运行中切掌机 / 主机（接口 v2.15，会话在跑才调）：0=已应用；<0=宿主拒绝。 */

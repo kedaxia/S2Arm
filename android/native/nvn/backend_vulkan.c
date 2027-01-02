@@ -19174,7 +19174,13 @@ static void ma_tick(void) {
         //   进程内没有别的驱动用量来源，明写不可得，比账靠外部 dumpsys 对时
         at += snprintf(line + at, sizeof line - (size_t)at, " | heaps 驱动用量不可得（无 VK_EXT_memory_budget）");
     if (at > 0 && (size_t)at < sizeof line) at += obj_line(line + at, sizeof line - (size_t)at);
-    if (at > 0 && (size_t)at < sizeof line) {
+    // /proc/self/smaps 会遍历整份映射，常规内存读数与低内存收缩不依赖这次普查。
+#ifdef __ANDROID__
+    const int scan_kgsl_maps = nvn_plat_flag("nvk_mem_smaps", 0);
+#else
+    const int scan_kgsl_maps = 1;
+#endif
+    if (scan_kgsl_maps && at > 0 && (size_t)at < sizeof line) {
         unsigned nm = 0; const long long kk = nvn_vk_kgsl_map_kb(NULL, &nm);
         at += kk < 0 ? snprintf(line + at, sizeof line - (size_t)at, " | kgsl 映射 读不了")
                      : snprintf(line + at, sizeof line - (size_t)at, " | kgsl 映射 Rss %.1fMiB（%u 段；驱动对象：命令缓冲 / 管线 / 查询，不含显存与描述符池）", (double)kk / 1024.0, nm);
