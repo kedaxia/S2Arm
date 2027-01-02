@@ -110,7 +110,7 @@ static const char *why_text(int why) {
     case S2A_TURBO_WHY_IDLE: return "没在出图";
     case S2A_TURBO_WHY_CAP_DROP: return "系统在压上限";
     case S2A_TURBO_WHY_NO_GAIN: return "没有收益";
-    case S2A_TURBO_WHY_NOT_GPU: return "瓶颈不在 GPU，连续五窗未见持续收益，冷却 30 秒";
+    case S2A_TURBO_WHY_NOT_GPU: return "瓶颈不在 GPU，连续五窗未见持续收益";
     case S2A_TURBO_WHY_POWER: return "系统高温或省电，解除后冷却 30 秒";
     case S2A_TURBO_WHY_RECHECK: return "提频满时长，定期释放复核收益";
     default: return "-";
@@ -308,7 +308,12 @@ static void *gpu_turbo_main(void *arg) {
     while (!atomic_load(&g_stop)) {
         uint64_t now = now_ns();
         int k = atomic_load_explicit(&g_kick, memory_order_relaxed);
-        if (k != kick) { kick = k; next_tick = 0; }
+        if (k != kick) {
+            kick = k;
+            // 不把切后台的缺帧与旧 GPU 计时混进恢复后的第一个窗口。保留保护期限。
+            next_tick = next_stat = 0;
+            if (state.win_valid && atomic_load(&g_fg) && atomic_load(&g_surface)) s2a_turbo_reset_run(&state);
+        }
         if (now >= next_tick) {
             gq_poll(&gq, now);
             const int idle_now = s2a_idle_is_active();
@@ -340,6 +345,15 @@ static void *gpu_turbo_main(void *arg) {
                              mode_name(in.mode), S2A_TURBO_ENTER_WINDOWS,
                              state.ceil_permille >= 0 ? "" : "（读不到）",
                              state.ceil_permille >= 0 ? state.ceil_permille / 10 : 0);
+                    if (state.early_probe) {
+                        const size_t n = strlen(text);
+                        snprintf(text + n, sizeof text - n, "，冷却中提前复测，GPU 占目标帧预算 %d%%",
+                                 state.gpu_permille / 10);
+                    }
+                } else if (state.why == S2A_TURBO_WHY_NOT_GPU || state.why == S2A_TURBO_WHY_RECHECK) {
+                    snprintf(text, sizeof text, "GPU 锁频关 原因=%s，冷却最长 %u 秒，%s",
+                             why_text(state.why), (unsigned)((state.cool_until_ns - now) / 1000000000ull),
+                             state.probe_at_ns ? "每秒复核负载" : "本轮不提前恢复");
                 } else {
                     snprintf(text, sizeof text, "GPU 锁频关 原因=%s%s", why_text(state.why),
                              state.latched ? "，本局不再出手" : "");

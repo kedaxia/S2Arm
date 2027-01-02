@@ -697,7 +697,7 @@ void main() {{
         mutants = [
             ('one-thread', 'const unsigned want = peek_threads_want();', 'const unsigned want = peek_threads_want() ? 1u : 1u;',
              'three programs compile at the same time on three peek threads'),
-            ('no-cap', '        if (cap && mono_ms() - t0 >= cap) {', '        if (0) {',
+            ('no-cap', '    const uint32_t cap = fu_wait_cap_ms();', '    const uint32_t cap = 0;',
              'submit thread gives up F after the 300 ms cap'),
             ('lib-only', '    struct entry *e = work_run(s, NVN_LF_CACHE_MISS, NULL, peek_live() ? WR_BG_LIVE : WR_BG_LIB);',
              '    struct entry *e = work_run(s, NVN_LF_CACHE_MISS, NULL, WR_BG_LIB);',

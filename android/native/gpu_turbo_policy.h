@@ -33,6 +33,11 @@ enum { S2A_TURBO_OFF = 0, S2A_TURBO_ALWAYS = 1, S2A_TURBO_AUTO = 2 };
 #define S2A_TURBO_NOT_GPU_ACTIVE_PERMILLE 500              // 锁频中仍掉帧且 GPU 均耗时 < 实际帧时的 50% = 瓶颈不在 GPU
 #define S2A_TURBO_COOL_NS 30000000000ull   // 自动档释放后的冷却，独立于游戏切档和短暂失焦
 #define S2A_TURBO_WARM_COOL_NS 45000000000ull
+// 提频后仍有收益检查。提前恢复仅允许在主动释放后，保留最短休息和连续三窗的负载门槛。
+#define S2A_TURBO_PROBE_MIN_NS 5000000000ull
+#define S2A_TURBO_WARM_PROBE_MIN_NS 8000000000ull
+#define S2A_TURBO_PROBE_FPS_PCT 80
+#define S2A_TURBO_PROBE_GPU_PCT 85
 #define S2A_TURBO_MAX_CONTINUOUS_NS 120000000000ull
 #define S2A_TURBO_WARM_MAX_CONTINUOUS_NS 60000000000ull
 #define S2A_TURBO_RETARGET_WINDOWS 3
@@ -92,6 +97,8 @@ struct s2a_turbo_state {
     int gpu_permille;
     int not_gpu_run;
     uint64_t cool_until_ns;
+    uint64_t probe_at_ns;  // 0 = 不允许提前试（含热保护和上一次提前试失败）
+    int early_probe;       // 当前提频由冷却期间的持续掉帧触发
     uint64_t low_frames[S2A_TURBO_NOT_GPU_WINDOWS], low_ns[S2A_TURBO_NOT_GPU_WINDOWS];
     // 锁频期间
     uint32_t base_cap;                 // 锁频前近几个窗口里上限的最小值
@@ -109,9 +116,10 @@ static inline void s2a_turbo_reset_all(struct s2a_turbo_state *st) { memset(st, 
 static inline void s2a_turbo_reset_run(struct s2a_turbo_state *st) {
     const int latched = st->latched;
     const uint64_t target = st->target_ns, cool = st->cool_until_ns;
+    const uint64_t probe = st->probe_at_ns;
     const uint64_t until = st->nogain_until_ns, backoff = st->nogain_backoff_ns;
     memset(st, 0, sizeof *st);
-    st->target_ns = target; st->cool_until_ns = cool;
+    st->target_ns = target; st->cool_until_ns = cool; st->probe_at_ns = probe;
     st->latched = latched; st->nogain_until_ns = until; st->nogain_backoff_ns = backoff;
 }
 
@@ -202,6 +210,25 @@ static inline int s2a_turbo_lost_gain(struct s2a_turbo_state *st, const struct s
     return !s2a_turbo_gain_ok(st->pre_df, st->pre_dt, frames, ns);
 }
 
+static inline void s2a_turbo_cool(struct s2a_turbo_state *st, const struct s2a_turbo_in *in) {
+    st->cool_until_ns = in->now_ns + (in->warm ? S2A_TURBO_WARM_COOL_NS : S2A_TURBO_COOL_NS);
+    // 提前试了一次又因非 GPU 瓶颈退出时完整休息，防止每几秒开关一次。
+    st->probe_at_ns = st->early_probe && st->why == S2A_TURBO_WHY_NOT_GPU ? 0 :
+        in->now_ns + (in->warm ? S2A_TURBO_WARM_PROBE_MIN_NS : S2A_TURBO_PROBE_MIN_NS);
+}
+
+// 用完整的低帧窗口复核。目标不同、后台恢复、漏采样或只有短促编译尖峰均不借用旧窗口。
+static inline int s2a_turbo_probe_ready(const struct s2a_turbo_state *st, uint64_t now) {
+    if (!st->probe_at_ns || now < st->probe_at_ns || st->ring_n != S2A_TURBO_ENTER_WINDOWS) return 0;
+    for (int i = 0; i < st->ring_n; i++) {
+        const struct s2a_turbo_win *w = &st->ring[i];
+        if (!w->df || w->dt > S2A_TURBO_WINDOW_NS + S2A_TURBO_TICK_NS || w->gn < 3 ||
+            w->df * st->target_ns * 100 >= w->dt * S2A_TURBO_PROBE_FPS_PCT ||
+            w->gw / w->gn < st->target_ns * S2A_TURBO_PROBE_GPU_PCT / 100) return 0;
+    }
+    return 1;
+}
+
 // 每个判定周期调一次，返回此刻该不该锁频；状态都在 st 里。
 static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_turbo_in *in) {
     if (in->mode == S2A_TURBO_OFF) {
@@ -223,6 +250,7 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
     if (in->power_limited) {
         const int was = st->active;
         s2a_turbo_reset_run(st);
+        st->probe_at_ns = 0;   // 严重热状态和系统省电的恢复不走提前路径
         st->cool_until_ns = in->now_ns + S2A_TURBO_COOL_NS;
         if (was) st->why = S2A_TURBO_WHY_POWER;
         return 0;
@@ -240,6 +268,7 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
     if (!st->target_ns) st->target_ns = in->period_ns;
     if (!st->win_valid || in->now_ns < st->win_ns) {   // 第一次，或时钟倒退：重开窗口，连续数不带过去
         st->calm_ns = 0;
+        st->ring_n = 0;
         st->not_gpu_run = 0;
         st->pending_target_ns = 0;
         st->pending_target_run = 0;
@@ -285,6 +314,12 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
         w.gw = in->gpu_work_ns - st->win_gw; w.gn = in->gpu_samples - st->win_gn;
     }
     const int same_request = st->win_changes == in->changes;
+    if (!st->active && st->pending_target_run && in->now_ns < st->cool_until_ns) {
+        // 尚未确认的切档不能帮忙凑足提前恢复条件。
+        st->ring_n = st->late_run = 0;
+        s2a_turbo_open_window(st, in);
+        return 0;
+    }
     s2a_turbo_ring_push(st, &w);
     s2a_turbo_open_window(st, in);
 
@@ -292,7 +327,11 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
         if (late) { if (st->late_run < 1000) st->late_run++; } else st->late_run = 0;
         if (st->late_run < S2A_TURBO_ENTER_WINDOWS) { st->block = S2A_TURBO_BLOCK_NONE; return 0; }
         if (st->latched) { st->block = S2A_TURBO_BLOCK_LATCHED; return 0; }
-        if (in->now_ns < st->cool_until_ns || in->now_ns < st->nogain_until_ns) { st->block = S2A_TURBO_BLOCK_BACKOFF; return 0; }   // 刚试过没有收益：暂缓期内不再试；慢窗口数留着，到点接着判
+        const int cooling = in->now_ns < st->cool_until_ns;
+        if (in->now_ns < st->nogain_until_ns || (cooling && !s2a_turbo_probe_ready(st, in->now_ns))) {
+            st->block = S2A_TURBO_BLOCK_BACKOFF;
+            return 0;
+        }
         st->ceil_permille = s2a_turbo_ceil_permille(st);
         if (st->ceil_permille >= S2A_TURBO_CEIL_PERMILLE) {   // 已顶在上限：没有东西可托。慢窗口数留着，下个窗口接着判
             st->block = S2A_TURBO_BLOCK_CEILING;
@@ -304,6 +343,8 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
             return 0;
         }
         st->block = S2A_TURBO_BLOCK_NONE;
+        st->early_probe = cooling;
+        st->probe_at_ns = 0;   // 消耗本轮唯一一次提前复测机会
         const uint64_t doubled = st->prev_hold_ns * 2 > S2A_TURBO_HOLD_MAX_NS ? S2A_TURBO_HOLD_MAX_NS : st->prev_hold_ns * 2;
         st->hold_ns = !in->warm && st->released_ns && in->now_ns - st->released_ns <= S2A_TURBO_REARM_NS && doubled > S2A_TURBO_HOLD_MIN_NS
             ? doubled : S2A_TURBO_HOLD_MIN_NS;
@@ -334,7 +375,7 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
     } else st->drop_run = 0;
     if (s2a_turbo_lost_gain(st, &w, late && same_request)) {
         s2a_turbo_release(st, S2A_TURBO_WHY_NOT_GPU);
-        st->cool_until_ns = in->now_ns + (in->warm ? S2A_TURBO_WARM_COOL_NS : S2A_TURBO_COOL_NS);
+        s2a_turbo_cool(st, in);
         st->released_ns = st->prev_hold_ns = 0;
         return 0;
     }
@@ -369,7 +410,7 @@ static inline int s2a_turbo_step(struct s2a_turbo_state *st, const struct s2a_tu
     const uint64_t max_cont = in->warm ? S2A_TURBO_WARM_MAX_CONTINUOUS_NS : S2A_TURBO_MAX_CONTINUOUS_NS;
     if (in->now_ns - st->boost_start_ns >= max_cont) {
         s2a_turbo_release(st, S2A_TURBO_WHY_RECHECK);
-        st->cool_until_ns = in->now_ns + (in->warm ? S2A_TURBO_WARM_COOL_NS : S2A_TURBO_COOL_NS);
+        s2a_turbo_cool(st, in);
         st->released_ns = st->prev_hold_ns = 0;
         return 0;
     }

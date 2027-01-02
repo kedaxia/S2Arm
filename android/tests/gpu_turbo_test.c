@@ -339,7 +339,27 @@ static void test_power_limit(void) {
     s2a_gpu_turbo_stop();
 }
 
+
+static void test_resume_under_pressure(void) {
+    world_reset(); atomic_store(&prop_gpu, "auto"); atomic_store(&thermal, 1);
+    start_game(); CHECK(WAIT_UNTIL(s2a_gpu_turbo_test_ticks() >= 1));
+    paced_gpu(5, 18, PERIOD30, 28 * MS);
+    paced_gpu(6, 18, PERIOD30, 12 * MS);
+    CHECK(!atomic_load(&turbo_state) && log_has("最长 45 秒"));
+    s2a_gpu_turbo_set_foreground(0); advance(11 * SEC);
+    CHECK(!atomic_load(&turbo_state));
+    s2a_gpu_turbo_set_foreground(1); advance(250 * MS);
+    paced_gpu(2, 9, PERIOD30, 45 * MS);
+    CHECK(!atomic_load(&turbo_state));
+    paced_gpu(2, 9, PERIOD30, 45 * MS);
+    CHECK(atomic_load(&turbo_state) && log_has("冷却中提前复测"));
+    atomic_store(&thermal, 2); advance(250 * MS);
+    CHECK(!atomic_load(&turbo_state));
+    atomic_store(&thermal, -1); s2a_gpu_turbo_stop();
+}
+
 int main(void) {
+    test_resume_under_pressure();
     test_present_period();
     test_gpu_turbo();
     test_no_cpu_floor();

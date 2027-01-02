@@ -64,7 +64,7 @@ static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,
 static void sleep_ms(unsigned ms) { struct timespec t = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L}; nanosleep(&t, NULL); }
 
 // ---------- 建管线替身：后端缓存 + 按调用序号的闸 ----------
-enum { MAXP = 512, GATE_OPEN = 0, GATE_HOLD = 1 };   // 单次大提交用例（c_peek_big_submit）一次就 200 条
+enum { MAXP = 768, GATE_OPEN = 0, GATE_HOLD = 1 };   // 三组大提交各 200 条，替身跨局保留旧管线来查误用
 struct fpipe { struct nvn_gpu_pipe_s s; nvn_gpu_pipe_desc d; int session; };
 static struct fpipe g_p[MAXP]; static int g_np;
 static pthread_mutex_t g_bmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_bcv = PTHREAD_COND_INITIALIZER;
@@ -427,6 +427,7 @@ uint64_t rp_peek_count(int c);   // rp_peek.inc 读数：6 踢出、7 后端已�
 void rp_peek_submit(const uint64_t *h, int n);
 void rp_peek_on_shader_miss(void);
 void rp_peek_on_shader_build(void) __attribute__((weak));
+void rp_peek_on_shader_wait(void) __attribute__((weak));
 static int g_miss_trigger, g_miss_seen_kicks;
 static int g_cached_build;
 int rp_shader_resolve(const struct rp_shader_req *q, const struct rp_prog **out) {
@@ -439,6 +440,15 @@ int rp_shader_resolve(const struct rp_shader_req *q, const struct rp_prog **out)
                 const uint64_t runs = rp_peek_count(0);
                 rp_peek_on_shader_build();
                 CHECK(rp_peek_count(0) == runs);   // 同帧再次从库建程序不再推演
+                if (g_cached_build == 2) {
+                    // 同一大提交、前一段推演已截断。队列忙时不继续，空闲时同帧最多续一段。
+                    atomic_store(&g_fetch_busy, 1);
+                    if (rp_peek_on_shader_wait) rp_peek_on_shader_wait();
+                    CHECK(rp_peek_count(0) == runs);
+                    atomic_store(&g_fetch_busy, 0);
+                    if (rp_peek_on_shader_wait) { rp_peek_on_shader_wait(); rp_peek_on_shader_wait(); }
+                    CHECK(rp_peek_count(0) == runs + 1);
+                }
             }
         } else rp_peek_on_shader_miss();
         g_miss_seen_kicks = (int)(rp_peek_count(6) - k0);
@@ -734,8 +744,10 @@ static void c_reflect(int proof, int expected_draws) {
 //     fetch = 1：推演时程序都不在手（本局第一次出现），走交后台取库、取到后踢出（同真机那帧：程序不在手 190 笔）。
 //     读数判：推演踢出（取库：交后台取库）至少 N − 8 笔——修前一帧至多推两次（提交开头 + 第一次接手）= 两批。
 //     负对照 S2A_PA_NEG=peek_resume（接手时不接着推）：红
-static void c_peek_big_submit(int fetch) {
-    CASE_BEGIN(); g_peek = 1; session_begin(); peek_open_window();
+static void c_peek_big_submit(int fetch, int shader_wait) {
+    CASE_BEGIN(); g_peek = 1; session_begin();
+    if (shader_wait) g_claim_override = 1;   // 首次推演由等待之前的程序创建触发，并非来自上次提交
+    else peek_open_window();
     enum { N = 200, L = 8 };   // 一次提交 L 条命令列表（测试流一条 4 KiB，放不下 N 笔）
     static stream s[L]; memset(s, 0, sizeof s); peek_prog();
     g_pk_c8 = mk_tex(251 + fetch * 2, 0x100000, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
@@ -756,7 +768,9 @@ static void c_peek_big_submit(int fetch) {
     const uint64_t c0 = rp_fu_claim_count(); const int d0 = g_gdraws;
     pthread_mutex_lock(&g_bmu); const int fg0 = g_fg_builds; pthread_mutex_unlock(&g_bmu);
     g_peek_prog = !fetch; g_lib_has = 1;
+    if (shader_wait) { g_miss_trigger = 1; g_cached_build = 2; }
     nvn_be_submit(NULL, hs, L); fake_complete(NVN_GPU_DONE_OK);   // 提交开头推一次（窗口里），之后每次接手当场建之前接着推
+    if (shader_wait) { CHECK(g_miss_trigger == 2); g_cached_build = 0; }
     const uint64_t fetched = rp_peek_count(18) - f0;
     while (atomic_load(&g_fetch_done) < g_fetch_calls) sleep_ms(1);   // 取库回调全部跑完再收尾（按事件等；回调里配方已在建的既不算踢出也不算 NULL）
     g_peek_prog = 1;
@@ -770,7 +784,7 @@ static void c_peek_big_submit(int fetch) {
     else CHECK(kicked >= N - 8);                                  // 整次提交的配方都踢给了后台
     CHECK(rp_peek_count(17) > r0);                                // 是接着截断处推到的
     session_end(); g_peek = 0; g_claim_override = 0;
-    CASE_END(fetch ? "首遇推演：单次大提交里程序不在手的笔，接手时接着推、整次提交都交后台取库" : "首遇推演：单次大提交里每次接手接着截断处推，整次提交的配方都踢给后台");
+    CASE_END(shader_wait ? "在途等待：取库忙时避让，空闲只接续一次，绘制完整" : fetch ? "首遇推演：单次大提交里程序不在手的笔，接手时接着推、整次提交都交后台取库" : "首遇推演：单次大提交里每次接手接着截断处推，整次提交的配方都踢给后台");
 }
 
 // ---------- 首遇推演·计算（12-17）：计算管线只按着色器建键，程序到手就能在后台建 ----------
@@ -979,7 +993,7 @@ int main(int argc, char **argv) {
         c_steady_skip(); c_same_ident_new_shaders(); c_first_frame_waits(); c_ssbo_waits(); c_occl_waits(); c_tf_not_fu_skip(); c_frame_budget(); c_stuck_cap(); c_stop_discards();
         c_claim(-1); c_claim(1); c_claim(0);
         c_peek_three(); c_peek_identical(); c_peek_superset(); c_peek_queued(); c_peek_dss(); c_peek_fetch(0); c_peek_fetch(1); c_peek_shader_miss(0); c_peek_shader_miss(1);
-        c_peek_big_submit(0); c_peek_big_submit(1);
+        c_peek_big_submit(0, 0); c_peek_big_submit(1, 0); c_peek_big_submit(0, 1);
         c_peek_compute(0); c_peek_compute(1); c_peek_compute(2); c_peek_cs_retry(); c_peek_tensor();
     }
     CHECK(g_borrows == g_returns);

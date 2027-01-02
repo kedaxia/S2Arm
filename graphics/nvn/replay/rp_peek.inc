@@ -418,6 +418,26 @@ static void pk_before_shader(int cached) {
 }
 void rp_peek_on_shader_miss(void) { pk_before_shader(0); }
 void rp_peek_on_shader_build(void) { pk_before_shader(1); }
+// 同一图形程序还在后台创建。取库队列没有积压时，每帧至多补一段短推演。
+// 只能接着当前提交内的游标走，绝不解引用已回放完的命令列表。
+static uint64_t g_pk_wait_frame = ~0ull;
+void rp_peek_on_shader_wait(void) {
+    if (!pk_on() || g_pk_in_peek || (rp_shader_peek_fetch_busy && rp_shader_peek_fetch_busy())) return;
+    const uint64_t f = rp_frame();
+    if (g_pk_wait_frame == f) return;
+    if (g_pk_frame != f) {
+        pk_before_shader(1);
+        if (g_pk_frame == f) g_pk_wait_frame = f;
+        return;
+    }
+    if (g_pk.resumable != 2 || g_pk.sub_seq != g_pk_subseq) return;
+    g_pk_wait_frame = f;
+    g_pk_in_peek = 1;
+    g_pkt.resumed++;
+    pk_go(&g_pk, g_pk.resume_p, rp_fu_now(), PK_BUDGET_SUB_NS);
+    g_pk_in_peek = 0;
+    if (!g_pk_until && g_pk.resumable == 1) g_pk.resumable = 0;
+}
 // 不可跳的首遇管线要当场建（rp_draw_pipe_async 的接手之前）：记一笔接手；一帧第一次时从回放此刻往后推演，并开 1 秒窗口；
 //   之后每次接手，上一次推演截断了、截断处还在回放范围里（排队提交，或同一次提交）就从截断处接着推：大提交里提交线程每建一条，后台就多领一批
 static void rp_peek_on_claim(void) {
@@ -465,6 +485,7 @@ uint64_t rp_peek_count(int c) {
 static void rp_peek_reset(void) {
     for (int i = 0; i < PK_USE_SET; ++i) __atomic_store_n(&g_pk_use[i], 0, __ATOMIC_RELAXED);
     for (int i = 0; i < PK_CS_SET; ++i) __atomic_store_n(&g_pk_cs[i].state, 0, __ATOMIC_RELEASE);
+    g_pk_wait_frame = ~0ull;
     g_pk_on = -1; g_pk_in_peek = 0; g_pk_until = g_pk_use_until = 0; g_pk_ncov = 0; g_pk.resumable = 0; g_pk.skip_first = 0; memset(g_pkf_l, 0, sizeof g_pkf_l); g_pk_frame = g_pk_cframe = ~0ull; g_pk_claims = 0; g_pk_log_ns = 0; g_pk_ups_l = 0;
     memset(&g_pkt, 0, sizeof g_pkt); memset(&g_pkl, 0, sizeof g_pkl); memset(g_pkc_l, 0, sizeof g_pkc_l);
 }

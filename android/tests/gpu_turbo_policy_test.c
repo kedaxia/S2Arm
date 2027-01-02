@@ -605,7 +605,83 @@ static void test_warm_and_retarget_debounce(void) {
     CHECK(sim_run(&s, 22.0, 32) == 1 && s.st.bench == S2A_TURBO_BENCH_DONE);
 }
 
+
+// 直接走策略的真实入口与退出条件。先让提频确实带来收益，再观察释放后的每一秒。
+static void reach_recheck(struct sim *s, int warm) {
+    sim_init(s, S2A_TURBO_AUTO, PERIOD30);
+    s->in.warm = warm;
+    CHECK(sim_run_gpu(s, 20, 28 * MS, 13));
+    CHECK(!sim_run_gpu(s, 24, 16 * MS, 4 * (warm ? 60 : 120)));
+    CHECK(s->st.why == S2A_TURBO_WHY_RECHECK);
+}
+
+static void test_adaptive_cool(void) {
+    struct sim s;
+    for (int warm = 0; warm <= 1; ++warm) {
+        reach_recheck(&s, warm);
+        CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * (warm ? 8 : 5) - 1));
+        CHECK(sim_tick_gpu(&s, 16, 35 * MS));
+        CHECK(s.st.bench == S2A_TURBO_BENCH_SETTLE);
+        CHECK(sim_run_gpu(&s, 24, 16 * MS, 4 * 15) && s.st.bench == S2A_TURBO_BENCH_DONE);
+        s.in.power_limited = 1;
+        CHECK(!sim_tick_gpu(&s, 16, 35 * MS));
+        s.in.power_limited = 0;
+        CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 29));
+        CHECK(sim_run_gpu(&s, 16, 35 * MS, 4 * 2));
+    }
+    // 未达标但不算明显掉帧、CPU 瓶颈、缺样本均不得提前重试。单个尖峰也不算连续。
+    reach_recheck(&s, 1);
+    CHECK(!sim_run_gpu(&s, 25, 35 * MS, 4 * 10));
+    CHECK(!sim_run_gpu(&s, 16, 12 * MS, 4 * 8));
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 2));
+    CHECK(!sim_run_gpu(&s, 16, 0, 4));
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 2));
+    CHECK(sim_run_gpu(&s, 16, 35 * MS, 4));
+    // 恢复后出图没改善，仍然执行原有无收益退避。
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 15));
+    CHECK(s.st.why == S2A_TURBO_WHY_NO_GAIN && s.st.nogain_until_ns > s.in.now_ns);
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 50));
+
+    // 短时掉帧、随后切到后台。回来从三份新窗口判断，不沿用离开前的样本。
+    reach_recheck(&s, 1);
+    CHECK(!sim_run_gpu(&s, 14, 38 * MS, 4 * 2));
+    s.in.foreground = 0;
+    CHECK(!sim_run_gpu(&s, 0, 0, 4 * 11));
+    s.in.foreground = 1;
+    CHECK(!sim_run_gpu(&s, 9, 45 * MS, 12));
+    CHECK(sim_tick_gpu(&s, 9, 45 * MS));
+
+    // 短暂切档期间的混合窗口不参与恢复判断。
+    reach_recheck(&s, 1);
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 7));
+    s.in.period_ns = 50 * MS;
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4));
+    s.in.period_ns = PERIOD30;
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 2));
+    CHECK(sim_run_gpu(&s, 16, 35 * MS, 4));
+
+    // “非 GPU”释放：如果重试后再度证实没收益，不能在同一轮里反复开关。
+    sim_init(&s, S2A_TURBO_AUTO, PERIOD30); s.in.warm = 1;
+    CHECK(sim_run_gpu(&s, 20, 28 * MS, 13));
+    CHECK(!sim_run_gpu(&s, 20, 14 * MS, 4 * 5));
+    CHECK(s.st.why == S2A_TURBO_WHY_NOT_GPU);
+    CHECK(sim_run_gpu(&s, 16, 35 * MS, 4 * 8));
+    CHECK(!sim_run_gpu(&s, 16, 12 * MS, 4 * 5));
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 25));
+
+    reach_recheck(&s, 1);
+    sim_cap(&s, CAP0); s.avg_khz = CAP0;
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 10));
+    CHECK(s.st.block == S2A_TURBO_BLOCK_CEILING);
+    reach_recheck(&s, 1);
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 7));
+    s.in.period_ns = 50 * MS;
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 4));
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 4));
+}
+
 int main(void) {
+    test_adaptive_cool();
     test_warm_and_retarget_debounce();
     test_retarget_and_calm();
     test_hist();
