@@ -14710,7 +14710,7 @@ static void t_pipe_memo(void) {
     nvn_gpu_pipe_desc da = d, db = d, dc = d; db.prim = 5; dc.prim = 6;
     CHECK(rp_pm_key_of(&da, &ka, &hx) && rp_pm_key_of(&db, &kb, &hx) && rp_pm_key_of(&dc, &kc, &hx));
     const struct { const struct rp_pm_key *k; uint64_t h; nvn_gpu_pipe p; } ks[3] = {
-        {&ka, 0x105, &tp[0]}, {&kb, 0x105, &tp[1]}, {&kc, 0x305, &tp[2]}};   // A/B 故意连散列也相同，必须比较完整键
+        {&ka, 0x105, &tp[0]}, {&kb, 0x105, &tp[1]}, {&kc, 0x105u + (RP_PM_N / RP_PM_WAYS), &tp[2]}};   // A/B 故意连散列也相同，必须比较完整键
     const int seq[8] = {0, 1, 0, 1, 0, 2, 0, 1};
     int miss = 0, wrong = 0, a_after_c = 0;
     for (int i = 0; i < 8; i++) {
