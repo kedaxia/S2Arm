@@ -1148,6 +1148,7 @@ uint64_t nvn_be_finish_publish(void) {
 // 分开才知道每帧 27–38 毫秒的等围栏里各占多少——两条路的根治法不一样（见 nvn_be_finish_publish 的开关说明）。
 void nvn_be_finish_wait(uint64_t fence) {
     if (!fence) return;
+  if (rp_fence_done(fence)) { pf_add(RP_PERF_WAIT_FIN_N, 1); fl_fence(0); return; }
     uint64_t t0 = now_ns(), c0 = thr_cpu_ns();
     RP_TB("s2a:finishwait"); nvn_gpu_rc r = nvn_gpu_fence_wait(fence, 5000000000ull, NULL); RP_TE();
     { uint64_t w = now_ns() - t0; pf_add(RP_PERF_WAIT_FIN_N, 1); pf_add(RP_PERF_WAIT_FIN_NS, w); fl_fence(w); }
