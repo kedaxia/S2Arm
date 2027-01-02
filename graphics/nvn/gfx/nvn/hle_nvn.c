@@ -34,7 +34,7 @@
 #include "nvn_gpu_busy.h"   // GPU 忙累计：拿到第一笔逐帧读数之前 s2a_gpu_busy_ms 报 -1（没有读数）
 #include "nvn_wide.h"        // 宽画布（安卓直连）：宽屏开时把 1920 宽的 16:9 画布放到屏幕宽；没开时每条规则原样返回
 #ifdef __ANDROID__
-#include "nvn_plat.h"
+#include "../../replay/nvn_plat.h"
 #endif
 #include <dlfcn.h>
 #include "../../../../runtime/include/s2a_lowva.h"   // #1143：安卓的虚拟池预留记进低区账（vpool_lv）
