@@ -2099,7 +2099,8 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     int w = nvn_be_wait(fence, 0);
     if (w > 0) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     if (w < 0) return NVN_SYNC_WAIT_RESULT_FAILED;
-    if (timeout) atomic_fetch_add_explicit(&g_syncwait_blocks, 1, memory_order_relaxed);
+    if (!timeout) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+    atomic_fetch_add_explicit(&g_syncwait_blocks, 1, memory_order_relaxed);
     w = nvn_be_wait(fence, timeout);
     return w > 0 ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : w < 0 ? NVN_SYNC_WAIT_RESULT_FAILED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
 }
