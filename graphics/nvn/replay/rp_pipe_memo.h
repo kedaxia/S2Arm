@@ -14,7 +14,7 @@
 
 #include "nvn_backend.h"
 
-#define RP_PM_N        512u   // 表项总数，2 的幂；两路组相联（256 组 × 2 路）
+#define RP_PM_N        2048u  // 表项总数，2 的幂；两路组相联（1024 组 × 2 路）
 #define RP_PM_WAYS     2u
 _Static_assert(RP_PM_WAYS == 2, "rp_pm_get 的换出选法按两路写");
 #define RP_PM_SPEC_MAX 4u     // 各阶段特化常量合计超过这个数不进表（选层折叠只用 1 条）
