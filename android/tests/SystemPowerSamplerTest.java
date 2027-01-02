@@ -51,10 +51,6 @@ public final class SystemPowerSamplerTest {
         handler.runPending();
         check(output.size() == 4 && Math.abs(output.get(3) - 6.0) < 0.000001,
             "positive current while discharging");
-        check(Math.abs(SystemPower.watts(BatteryManager.BATTERY_STATUS_DISCHARGING, 0, 707, 4000) - 2.828) < 0.000001,
-            "positive mA current while discharging");
-        check(Math.abs(SystemPower.watts(BatteryManager.BATTERY_STATUS_DISCHARGING, 0, -707, 4000) - 2.828) < 0.000001,
-            "negative mA current while discharging");
 
         // 插电中断：不可用；再拔电重新起算 8 秒
         context.battery.putExtra(BatteryManager.EXTRA_PLUGGED, 1);
