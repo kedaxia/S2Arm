@@ -21,6 +21,8 @@ public final class SystemPowerTest {
         check(sample, 3, 0, 1000000, 4000, 4.0, "positive current while discharging");
         check(sample, 3, 0, -125000, 3800, 0.475, "units and fractional watts");
         check(sample, 3, 0, 125000, 3800, 0.475, "sign-insensitive magnitude");
+        check(sample, 3, 0, 707, 4000, 2.828, "positive mA current normalized to uA");
+        check(sample, 3, 0, -707, 4000, 2.828, "negative mA current normalized to uA");
         check(sample, 2, 1, 1000000, 4000, Double.NaN, "charging");
         check(sample, 3, 1, -1000000, 4000, Double.NaN, "plugged AC while discharging status");
         check(sample, 3, 2, -1000000, 4000, Double.NaN, "plugged USB while discharging status");
