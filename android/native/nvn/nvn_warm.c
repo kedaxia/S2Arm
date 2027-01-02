@@ -666,6 +666,11 @@ static void *warm_main(void *unused) {
     // 成批新配方后尽快落盘（nvn_warm_burst.h；开关 nvk_warm_burst_save，缺省 1，局内只读一次）
     struct warm_save_clock sv = { .next_save = g_t0 + WARM_FIRST_SAVE_MS, .last_save = warm_now_ms(),
                                   .burst_on = nvn_plat_flag("nvk_warm_burst_save", 1) != 0 };
+    const int pace_ms_flag = nvn_plat_flag("nvk_warm_pace_ms", 4);
+    const uint32_t pace_ms = pace_ms_flag > 0 ? (uint32_t)pace_ms_flag : 0u;
+    const int pace_burst_flag = nvn_plat_flag("nvk_warm_pace_burst", 8);
+    const unsigned pace_burst = pace_burst_flag > 0 ? (unsigned)pace_burst_flag : 0u;
+    unsigned settled_burst = 0;
     int gfx_count = 0, gfx_at = -1;   // -1 = 包内配方还没打开（上一局清单做完才打开）
     struct nvk_prog_rec pr;
     struct nvk_pipe_rec qr;
@@ -796,6 +801,8 @@ static void *warm_main(void *unused) {
             } else if (list_done) { drained = 1; atomic_store(&g_why, WHY_DONE); warm_progress("全部完成"); }
             if (drained) atomic_store(&g_wp_phase, WARM_DONE);
             if (!drained && !did) (void)warm_sleep_or_stop(WARM_TICK_MS);
+        } else if (settled && pace_ms && warm_settled_pace_due(&settled_burst, pace_burst)) {
+            (void)warm_sleep_or_stop(pace_ms);
         }
         {
             int64_t now = warm_now_ms();

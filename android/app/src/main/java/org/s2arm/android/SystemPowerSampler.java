@@ -27,6 +27,7 @@ final class SystemPowerSampler implements Runnable {
     interface Sink {
         void battery(double watts);
         void rails(double watts);
+        default void sample(int status, int plugged, long ua, int mv, int deciC, double watts) { }
         void event(String line);
     }
 
@@ -77,16 +78,35 @@ final class SystemPowerSampler implements Runnable {
         if (rails != null) rails.stop();
     }
 
-    private double read() {
+    // 温度取自同一份电池广播，无额外系统调用。和功耗一起通过会话代号检查后才发往诊断。
+    private static final class Reading {
+        int status = -1, plugged = -1, mv = -1, deciC = Integer.MIN_VALUE;
+        long ua = Long.MIN_VALUE;
+        double watts = Double.NaN;
+    }
+
+    private void publish(Reading r) {
+        sink.battery(r.watts);
+        sink.sample(r.status, r.plugged, r.ua, r.mv, r.deciC, r.watts);
+    }
+
+    private Reading read() {
+        Reading r = new Reading();
         if (reset) { reset = false; lastPlugged = -1; unpluggedAt = Long.MAX_VALUE; }
         try {
             BatteryManager manager = context.getSystemService(BatteryManager.class);
             Intent state = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-            if (manager == null || state == null) return Double.NaN;
+            if (state == null) return r;
             int status = state.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
             int plugged = state.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1);
             int mv = state.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1);
+            r.status = status;
+            r.plugged = plugged;
+            r.mv = mv;
+            r.deciC = state.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
+            if (manager == null) return r;
             long ua = manager.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+            r.ua = ua;
             long now = SystemClock.elapsedRealtime();
             if (plugged != lastPlugged) {   // 观察到的拔电沿；读不到时 -1 也按非拔电处理
                 lastPlugged = plugged;
@@ -97,9 +117,10 @@ final class SystemPowerSampler implements Runnable {
                     " current_ua=" + ua + " voltage_mv=" + mv);
             boolean settled = plugged == 0 && status == BatteryManager.BATTERY_STATUS_DISCHARGING &&
                 now - unpluggedAt >= SETTLE_MS;
-            return settled ? SystemPower.watts(status, plugged, ua, mv) : Double.NaN;
+            if (settled) r.watts = SystemPower.watts(status, plugged, ua, mv);
+            return r;
         } catch (RuntimeException unavailable) {
-            return Double.NaN;
+            return r;
         }
     }
 
@@ -107,13 +128,13 @@ final class SystemPowerSampler implements Runnable {
         if (!running) return;   // stop 后迟到的回调不采
         boolean on = debugOn();
         if (!on) sink.battery(Double.NaN);
-        else if (worker == null) sink.battery(read());
+        else if (worker == null) publish(read());
         else if (!reading) {            // 上一拍还没回来就不再派：读卡住时主线程照常走拍子
             reading = true;
             final int gen = generation;
             worker.execute(() -> {
-                final double watts = read();
-                main.execute(() -> { reading = false; if (running && gen == generation) sink.battery(watts); });
+                final Reading result = read();
+                main.execute(() -> { reading = false; if (running && gen == generation && debugOn()) publish(result); });
             });
         }
         sink.rails(on && rails != null ? rails.poll() : Double.NaN);

@@ -118,7 +118,12 @@ int s2a_register_cs(const s2a_cs_api *api) {
 }
 void s2a_cs_handle_closed(uint32_t kind, uint64_t cookie) { if (g_cs.handle_closed) g_cs.handle_closed(kind, cookie); }
 void s2a_cs_thread_exit(uint32_t thread) { if (g_cs.thread_exit) g_cs.thread_exit(thread); }
-void s2a_cs_shutdown(const char *why) { if (g_cs.shutdown) g_cs.shutdown(why); }
+void s2a_cs_shutdown(const char *why) {
+    if (!g_cs.shutdown) { LOG("收局：C# 清理回调未登记"); return; }
+    LOG("收局：进入托管服务与显卡清理回调");
+    g_cs.shutdown(why);
+    LOG("收局：托管服务与显卡清理回调已返回");
+}
 
 // ---------- 已实现的系统调用集合（10-24 盘点：Ryujinx 实现的 72 个去掉 14 个系统进程级——应用 NPDM 许可不到）----------
 // 原生层（thread.c / svc_mem.c）与 C#（0x1F / 0x21 / 0x22）合起来的集合；改分派时同步改这里（运行时报「未实现」却在表里会报红提示表与分派不一致）

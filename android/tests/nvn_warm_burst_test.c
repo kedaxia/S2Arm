@@ -30,6 +30,12 @@ int main(void) {
     CK(warm_draw_busy(1, 5000000000ull, 0, T), "绘制路径正有 1 条在建：让路");
     CK(warm_draw_busy(0, 5299999999ull, 5000000000ull, T), "上一条建完 299.999999 毫秒：仍让路（成批首遇的空当）");
     CK(!warm_draw_busy(0, 5300000000ull, 5000000000ull, T), "上一条建完满 300 毫秒、没有在建：不让路");
-    printf("%s：%d 项，%d 项红\n", bad ? "RED" : "GREEN", n, bad);
+   unsigned burst = 0;
+CK(!warm_settled_pace_due(&burst, 0), "limit=0 不限速");
+for (int i = 0; i < 7; i++) CK(!warm_settled_pace_due(&burst, 8), "前 7 条不让出");
+CK(warm_settled_pace_due(&burst, 8), "第 8 条触发让出");
+CK(burst == 0, "触发让出后计数清零");
+CK(!warm_settled_pace_due(&burst, 8), "新一轮第 1 条不让出");
+ printf("%s：%d 项，%d 项红\n", bad ? "RED" : "GREEN", n, bad);
     return bad != 0;
 }

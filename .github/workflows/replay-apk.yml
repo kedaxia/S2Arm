@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2027 S2Arm contributors
+# 仅本分支测试包，不触发主线的 Publish APK Release。
+name: S2Arm replay performance APK
+
+on:
+  push:
+    branches: [android/replay-perf3, android/replay-perf4, android/replay-perf5, android/replay-perf6, android/replay-perf7]
+    paths:
+      - 'graphics/**'
+      - 'android/**'
+      - 'runtime/**'
+      - '.github/workflows/replay-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Android Docker toolchain image (cached)
+        uses: docker/build-push-action@v6
+        with:
+          context: android/docker
+          platforms: linux/amd64
+          load: true
+          tags: s2arm-android-build:1
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Restore Android build cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/s2a-cache
+          key: s2arm-android-cache-${{ runner.os }}-${{ hashFiles('android/docker/**', 'android/codecs/build.sh', 'runtime/rewriter/prepare_deps.py', 'android/app/build.gradle*') }}
+          restore-keys: |
+            s2arm-android-cache-${{ runner.os }}-
+
+      - name: Prepare build cache volume and pinned sources
+        run: |
+          mkdir -p "$RUNNER_TEMP/s2a-cache"
+          docker volume rm s2arm-android-build-cache 2>/dev/null || true
+          docker volume create --driver local --opt type=none --opt device="$RUNNER_TEMP/s2a-cache" --opt o=bind s2arm-android-build-cache
+          docker run --rm --user 0:0 -v s2arm-android-build-cache:/cache s2arm-android-build:1 chown -R "$(id -u):$(id -g)" /cache
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD,target=/src,readonly" \
+            --mount "type=volume,source=s2arm-android-build-cache,target=/cache" \
+            --env HOME=/cache/home --env S2A_BUILD_CACHE=/cache \
+            --workdir /src/android --entrypoint bash s2arm-android-build:1 \
+            -c '
+              set -euo pipefail
+              mkdir -p "$HOME"
+              bash codecs/build.sh --prepare-sources
+              REWRITER_DIR="$HOME/.s2arm/run/s2arm/deps/rewriter-deps"
+              if [ ! -f "$REWRITER_DIR/capstone-5.0.7/src/CMakeLists.txt" ] || [ ! -f "$REWRITER_DIR/lz4-4.4.5/lz4libs/lz4.c" ]; then
+                rm -rf "$REWRITER_DIR"
+                python3 /src/runtime/rewriter/prepare_deps.py "$REWRITER_DIR"
+              fi
+              test -f "$REWRITER_DIR/capstone-5.0.7/src/CMakeLists.txt"
+              test -f "$REWRITER_DIR/lz4-4.4.5/lz4libs/lz4.c"
+            '
+
+      - name: Build universal release APK
+        run: |
+          python3 android/tools/engine_template.py --out "$RUNNER_TEMP/engine" --without-payload
+
+      - name: Sign APK
+        env:
+          S2ARM_SIGNING_KEY_B64: ${{ secrets.S2ARM_SIGNING_KEY_B64 }}
+        run: |
+          cp "$RUNNER_TEMP/engine/universal-unsigned.apk" "$RUNNER_TEMP/S2Arm-Android.apk"
+          KEY_FILE="$RUNNER_TEMP/signing-key.json"
+          : "${S2ARM_SIGNING_KEY_B64:?Missing repository signing key}"
+          umask 077
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s' "$S2ARM_SIGNING_KEY_B64" | base64 -d > "$KEY_FILE"
+          KEY_MODE="persistent (repo secret)"
+          python3 android/tools/apk_sign.py sign "$RUNNER_TEMP/S2Arm-Android.apk" "$KEY_FILE"
+          ls -lh "$RUNNER_TEMP/S2Arm-Android.apk"
+          SHA=$(sha256sum "$RUNNER_TEMP/S2Arm-Android.apk" | awk '{print $1}')
+          {
+            echo "### S2Arm-Android.apk"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Signing key: ${KEY_MODE}"
+            echo "- SHA-256: \`${SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify signed APK
+        run: |
+          APK="$RUNNER_TEMP/S2Arm-Android.apk"
+          sha256sum "$APK"
+          unzip -tq "$APK"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$APK,target=/app.apk,readonly" \
+            --entrypoint /opt/android-sdk/build-tools/36.0.0/apksigner \
+            s2arm-android-build:1 verify --verbose --print-certs /app.apk
+
+      - name: Upload S2Arm-Android.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: S2Arm-Android-apk
+          path: ${{ runner.temp }}/S2Arm-Android.apk
+          retention-days: 30

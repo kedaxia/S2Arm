@@ -99,6 +99,36 @@ static void t_pool_scope_probe(void) {
 }
 
 // ---------- 平台替身 ----------
+#ifdef S2A_TEST_REPLAY_PERF
+static unsigned slow_lines;
+static char slow_last[960];
+void s2a_log_text(const char *line) {
+    if (!strncmp(line, "慢帧", strlen("慢帧"))) {
+        slow_lines++;
+        snprintf(slow_last, sizeof slow_last, "%s", line);
+    }
+}
+extern void rp_present_test_gap_ms(unsigned ms);
+static void t_slow_window(void) {
+    rp_present_test_gap_ms(10);
+    rp_present_test_gap_ms(100);
+    CHECK(slow_lines == 0);
+    for (int i = 0; i < 120; i++) rp_present_test_gap_ms(101);
+    CHECK(slow_lines == 120);
+    for (int w = 0; w < 300; w++) {
+        for (int i = 0; i < 22; i++) rp_present_test_gap_ms(200);
+        rp_present_test_gap_ms(450);
+        rp_present_test_gap_ms(150);
+        CHECK(slow_lines == 121u + (unsigned)w);
+        CHECK(strstr(slow_last, "24 次") && strstr(slow_last, "间隔 450.0 毫秒"));
+    }
+    for (int i = 0; i < 50; i++) rp_present_test_gap_ms(100);
+    CHECK(slow_lines == 420);
+    rp_present_test_gap_ms(900);
+    for (int i = 0; i < 41; i++) rp_present_test_gap_ms(100);
+    CHECK(slow_lines == 421 && strstr(slow_last, "间隔 900.0 毫秒"));
+}
+#endif
 static int g_red_lines; static char g_last_red[200];
 static int g_pf_red; static char g_pf_last[640];   // 图形管线失败分类的红行（rp_pfail_note）
 static int g_arena_truncated_lines;
@@ -14664,7 +14694,7 @@ static void t_pipe_memo(void) {
     int same_tail = 0;
     for (size_t i = offsetof(nvn_gpu_pipe_desc, cfmt); i < sizeof d; i++) {
         nvn_gpu_pipe_desc m = d; ((uint8_t *)&m)[i] ^= 0x01;
-        if (!rp_pm_key_of(&m, &k1, &h1) || !memcmp(&k0, &k1, sizeof k0)) same_tail++;
+        if (!rp_pm_key_of(&m, &k1, &h1) || !memcmp(&k0, &k1, sizeof k0) || h0 == h1) same_tail++;
     }
     nvn_gpu_pipe_desc m = d; m.st[2].sh = &g_fsh[0]; CHECK(rp_pm_key_of(&m, &k1, &h1) && memcmp(&k0, &k1, sizeof k0));
     m = d; m.st[1].spec[0].bits = 4; CHECK(rp_pm_key_of(&m, &k1, &h1) && memcmp(&k0, &k1, sizeof k0));
@@ -14680,7 +14710,7 @@ static void t_pipe_memo(void) {
     nvn_gpu_pipe_desc da = d, db = d, dc = d; db.prim = 5; dc.prim = 6;
     CHECK(rp_pm_key_of(&da, &ka, &hx) && rp_pm_key_of(&db, &kb, &hx) && rp_pm_key_of(&dc, &kc, &hx));
     const struct { const struct rp_pm_key *k; uint64_t h; nvn_gpu_pipe p; } ks[3] = {
-        {&ka, 0x105, &tp[0]}, {&kb, 0x205, &tp[1]}, {&kc, 0x305, &tp[2]}};
+        {&ka, 0x105, &tp[0]}, {&kb, 0x105, &tp[1]}, {&kc, 0x105u + (RP_PM_N / RP_PM_WAYS), &tp[2]}};   // A/B 故意连散列也相同，必须比较完整键
     const int seq[8] = {0, 1, 0, 1, 0, 2, 0, 1};
     int miss = 0, wrong = 0, a_after_c = 0;
     for (int i = 0; i < 8; i++) {
@@ -18881,6 +18911,9 @@ int main(int argc, char **argv) {
         return g_fail != 0;
     }
     if (argc > 1 && !strcmp(argv[1], "--dirtylog-off")) { g_dirtylog_dflt = g_flag_buf_dirtylog = 0; argc--; argv++; }   // 关那一档：整套用例走逐页退回路径
+#ifdef S2A_TEST_REPLAY_PERF
+    if (argc > 1 && !strcmp(argv[1], "--slow-window")) { t_slow_window(); printf("slow window: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+#endif
     if (argc > 1 && !strcmp(argv[1], "--pipe-memo")) { g_flag_pipe_memo = 1; t_pipe_memo(); printf("pipe memo: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
 #ifdef S2A_GPU_LAND_TEST
     if (argc > 1 && !strcmp(argv[1], "--mirror-on-demand")) {

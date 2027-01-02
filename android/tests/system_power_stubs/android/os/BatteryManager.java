@@ -7,6 +7,7 @@ public class BatteryManager {
     public static final int BATTERY_STATUS_NOT_CHARGING = 4;
     public static final int BATTERY_STATUS_FULL = 5;
     public static final String EXTRA_STATUS = "status", EXTRA_PLUGGED = "plugged", EXTRA_VOLTAGE = "voltage";
+    public static final String EXTRA_TEMPERATURE = "temperature";
     public long current = -1000000;
     public long getLongProperty(int property) { return current; }
 }

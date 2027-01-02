@@ -16,6 +16,8 @@ void s2a_gpu_turbo_stop(void);
 void s2a_gpu_turbo_present(uint64_t period_ns);
 // 图形层汇报已完成帧的 GPU 渲染耗时（ns）；0 忽略。供自动锁频区分 CPU 瓶颈与 GPU 瓶颈。
 void s2a_gpu_turbo_gpu_time(uint64_t gpu_ns);
+// 仅复用电池采样结果。温度单位为 0.1 摄氏度，功耗无有效读数时为 NaN。
+void s2a_gpu_turbo_battery(int status, int plugged, int64_t ua, int mv, int deci_c, double watts);
 #ifdef S2A_GPU_TURBO_TEST
 // 宿主测试：线程与判定的观测口，以及整套状态复位（必须在已停之后调）。
 uint64_t s2a_gpu_turbo_test_ticks(void);        // 已完成的判定周期数（一个周期的全部事做完才加）

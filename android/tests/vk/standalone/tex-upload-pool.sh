@@ -11,18 +11,18 @@ mkdir -p "$out"
 [ -f "$repo/build/c883-ndk/vulkan/vulkan_core.h" ] || { echo 'NDK 29 headers missing' >&2; exit 2; }
 
 inc=()
-for d in android/tests/vkhost build/c883-ndk graphics/nvn graphics/nvn/replay graphics/nvn/gfx/nvn graphics/nvn/gfx/nvn/include android/native android/native/nvn android/native/direct runtime/include; do
+for d in android/tests/vkhost build/c883-ndk graphics/nvn graphics/nvn/replay graphics/nvn/gfx/nvn graphics/nvn/gfx/nvn/include graphics/nvn/gfx/tex android/native android/native/nvn android/native/direct runtime/include; do
     inc+=(-I "$repo/$d")
 done
 common_src=()
-for f in android/native/nvn/nvn_pipe_flight.c android/native/nvn/nvn_vk_pipe_once.c android/native/direct/vk_device.c android/native/direct/gs_path.c android/native/capprobe/capprobe_host.c android/native/nvn/nvn_vk_format.c graphics/nvn/gfx/nvn/nvn_fmt_expand.c android/native/nvn/nvn_vk_bcdec.c android/native/nvn/nvn_vk_driver_cache.c runtime/src/s2a_sha256.c; do
+for f in android/native/nvn/nvn_pipe_flight.c android/native/nvn/nvn_vk_pipe_once.c android/native/direct/vk_device.c android/native/direct/gs_path.c android/native/capprobe/capprobe_host.c android/native/nvn/nvn_vk_format.c graphics/nvn/gfx/nvn/nvn_fmt_expand.c android/native/nvn/nvn_vk_bcdec.c android/native/nvn/nvn_vk_driver_cache.c runtime/src/s2a_sha256.c graphics/nvn/gfx/tex/nvn_deswizzle.c graphics/nvn/gfx/nvn/nvn_tex.c; do
     common_src+=("$repo/$f")
 done
 
 build_bin() {
     local inc_dir=$1 backend_c=$2 bin=$3
     cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
-        -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 \
+        -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_TEST_STG_PRESSURE \
         -I "$inc_dir" "${inc[@]}" \
         "$repo/android/tests/vk/t_tex_upload_pool.c" "$repo/graphics/nvn/replay/nvn_unimpl.c" \
         "$backend_c" "${common_src[@]}" \
@@ -195,7 +195,7 @@ import sys
 from mutate import need
 p = sys.argv[1]
 src = open(p, 'r', encoding='utf-8').read()
-old = '    if (g_seg_closed || g_tex_stg_bytes <= g_tex_stg_idle || !g_tex_stg_last_ns) return;'
+old = '    if (g_seg_closed || !g_tex_stg_bytes || !g_tex_stg_last_ns) return;'
 new = '    return;'
 need(src, old, 'tex-upload-pool trim mutation anchor missing')
 open(p, 'w', encoding='utf-8').write(src.replace(old, new, 1))

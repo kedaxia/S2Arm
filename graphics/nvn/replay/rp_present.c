@@ -110,23 +110,43 @@ void nvk_prog_epoch_hitch_take(char *line, size_t n) __attribute__((weak));
 // 慢帧行（缺省开、玩家包里也有，12-18）：相邻两次交上屏隔了 100 毫秒以上就打一行这一帧的账，判卡在哪一类：
 //   上屏线程在 CPU 上 / 不在 CPU 上各多久（不在 = 等围栏、等锁、被抢占、睡眠）、其中等围栏多久；回放本身多久；
 //   取窗口图 / 交上屏各多久；建管线（游戏线程按需建 / 后台预热，各几条多久，其中驱动缓存也没命中、真编了的几条多久）；
-//   驱动管线缓存取数据多久、起了几次写盘、此刻有没有写盘在进行。每局最多 SF_MAX_LINES 行（到顶打一行说明后不再打），
+//   驱动管线缓存取数据多久、起了几次写盘、此刻有没有写盘在进行。前 SF_DETAIL_LINES 条逐帧出，之后每 5 秒只留最慢一条和总次数。
 //   读数都是常开的原子累计，每帧取一次差：正常帧只多一次读线程 CPU 时钟与十来个原子读。
 void s2a_log_text(const char *line) __attribute__((weak));
 #pragma weak nvn_vk_slowframe_counters
-enum { SF_MAX_LINES = 120 };
+enum { SF_DETAIL_LINES = 120 };
 #define SF_SLOW_NS 100000000ull
-static struct { uint64_t cpu, wait_ns, wait_n, be[NVN_SF_N]; pthread_t tid; int have; unsigned lines; } g_sf;
+static struct {
+    uint64_t cpu, wait_ns, wait_n, be[NVN_SF_N];
+    pthread_t tid;
+    int have;
+    unsigned lines, count;
+    uint64_t elapsed, worst;
+    char detail[720];
+} g_sf;
+static void slowframe_log(const char *line) {
+    if (s2a_log_text) s2a_log_text(line); else nvn_plat_log(NVN_PLAT_LOG_INFO, "present", line);
+}
+static void slowframe_flush(void) {
+    if (g_sf.count) {
+        char b[880];
+        snprintf(b, sizeof b, "%s｜近 %.2f 秒超过 100 毫秒共 %u 次，列最慢帧", g_sf.detail,
+                 (double)g_sf.elapsed / 1e9, g_sf.count);
+        slowframe_log(b);
+    }
+    g_sf.count = 0;
+    g_sf.elapsed = g_sf.worst = 0;
+}
 static void slowframe_note(uint64_t gap, uint64_t ex, uint64_t draws, uint64_t subs, uint64_t acquire_ns, uint64_t present_ns) {
     uint64_t cpu = tc_thread_cpu_ns(), wns = 0, wn = 0, be[NVN_SF_N] = {0};
     rp_wait_totals(&wns, &wn);
     if (nvn_vk_slowframe_counters) nvn_vk_slowframe_counters(be);
     const pthread_t self = pthread_self();
-    if (g_sf.have && gap > SF_SLOW_NS && g_sf.lines <= SF_MAX_LINES) {
-        char b[720];
-        if (g_sf.lines++ == SF_MAX_LINES) {
-            snprintf(b, sizeof b, "慢帧：本局已打满 %d 行，之后的慢帧不再逐帧打（帧率行照旧）", SF_MAX_LINES);
-        } else {
+    const int aggregate = g_sf.lines >= SF_DETAIL_LINES;
+    if (aggregate) g_sf.elapsed += gap;
+    if (g_sf.have && gap > SF_SLOW_NS) {
+        if (aggregate) g_sf.count++;
+        if (!aggregate || gap > g_sf.worst) {
             // 上屏线程换了（极少）就没有可比的线程 CPU 时钟，两项写「-」
             const int same = cpu && g_sf.cpu && pthread_equal(self, g_sf.tid);
             char on[24] = "-", off[24] = "-";
@@ -138,7 +158,7 @@ static void slowframe_note(uint64_t gap, uint64_t ex, uint64_t draws, uint64_t s
             uint64_t d[NVN_SF_N];
             for (int i = 0; i < NVN_SF_N; i++) d[i] = be[i] - g_sf.be[i];
             const double ms = (double)gap / 1e6;
-            snprintf(b, sizeof b, "慢帧：第 %llu 帧 间隔 %.1f 毫秒｜上屏线程 在 CPU 上 %s 不在 %s｜等围栏 %llu 次 %.1f 毫秒｜回放 %.1f 毫秒（%llu 笔、提交 %llu 次）"
+            snprintf(g_sf.detail, sizeof g_sf.detail, "慢帧：第 %llu 帧 间隔 %.1f 毫秒｜上屏线程 在 CPU 上 %s 不在 %s｜等围栏 %llu 次 %.1f 毫秒｜回放 %.1f 毫秒（%llu 笔、提交 %llu 次）"
                      "｜取窗口图 %.1f 毫秒 交上屏 %.1f 毫秒｜建管线 绘制路径 %llu 条 %.1f 毫秒 预热 %llu 条 %.1f 毫秒 其中真编 %llu 条 %.1f 毫秒"
                      "｜驱动缓存 取数据 %.1f 毫秒 起写盘 %llu 次 写盘中 %s",
                      (unsigned long long)rp_frame(), ms,
@@ -151,13 +171,19 @@ static void slowframe_note(uint64_t gap, uint64_t ex, uint64_t draws, uint64_t s
                      (unsigned long long)d[NVN_SF_MISS_N], (double)d[NVN_SF_MISS_NS] / 1e6,
                      (double)d[NVN_SF_PLC_GET_NS] / 1e6, (unsigned long long)d[NVN_SF_PLC_SAVES],
                      be[NVN_SF_PLC_BUSY] || g_sf.be[NVN_SF_PLC_BUSY] ? "是" : "否");
+            if (aggregate) g_sf.worst = gap;
+            else { g_sf.lines++; slowframe_log(g_sf.detail); }
         }
-        // 玩家包要见到：有宿主日志（s2a_log_text）就只写它；nvn_plat_log 的普通行只在调试入口开着时进宿主日志，两个都写会在调试局里重一行
-        if (s2a_log_text) s2a_log_text(b); else nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b);
     }
+    if (g_sf.elapsed >= 5000000000ull) slowframe_flush();
     g_sf.cpu = cpu; g_sf.wait_ns = wns; g_sf.wait_n = wn; g_sf.tid = self; g_sf.have = 1;
     memcpy(g_sf.be, be, sizeof be);
 }
+#ifdef S2A_TEST_REPLAY_PERF
+void rp_present_test_gap_ms(unsigned ms) {
+    slowframe_note((uint64_t)ms * 1000000ull, 0, 0, 0, 0, 0);
+}
+#endif
 static void frame_gap_note(uint64_t acquire_ns, uint64_t present_ns) {
     uint64_t now = plat_now_ns(), d = g_gap_last ? now - g_gap_last : 0; g_gap_last = now;
     if (!d) return;

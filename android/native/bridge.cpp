@@ -9,7 +9,10 @@
 #ifndef M_CACHE_COUNT_MAX
 #define M_CACHE_COUNT_MAX (-200)   // bionic 的选项号（次级分配器空闲大块缓存的条数）；NDK 的 malloc.h 未必带这个宏
 #endif
-
+#ifndef M_PURGE
+#define M_PURGE (-101)             // bionic 选项：向内核归还空闲原生堆页（madvise）
+#endif
+extern "C" void nvn_vk_memory_pressure(void) __attribute__((weak));
 #include "capture_jpeg.h"
 #include "debug_environment.h"
 #include "debug_gate.h"
@@ -1550,6 +1553,10 @@ Java_org_s2arm_android_NativeBridge_setForeground(JNIEnv *, jclass, jlong handle
 extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_memoryWarning(JNIEnv *, jclass) {
     s2a_android_dguard_memory_warning();
+    if (nvn_vk_memory_pressure) nvn_vk_memory_pressure();
+#ifdef __ANDROID__   // 只给安卓：bionic 的 M_PURGE 用于归还空闲原生堆页
+    mallopt(M_PURGE, 0);
+#endif
 }
 extern "C" JNIEXPORT jlong JNICALL
 Java_org_s2arm_android_NativeBridge_guestBackingBytes(JNIEnv *, jclass) {
@@ -1571,6 +1578,11 @@ Java_org_s2arm_android_NativeBridge_warmProgress(JNIEnv *env, jclass) {
     jlongArray out = env->NewLongArray(7);
     if (out) env->SetLongArrayRegion(out, 0, 7, v);
     return out;
+}
+extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_reportBatterySample(JNIEnv *, jclass, jint status, jint plugged,
+                                                       jlong ua, jint mv, jint deci_c, jdouble watts) {
+    s2a_gpu_turbo_battery(status, plugged, ua, mv, deci_c, watts);
 }
 // #48 P8：PowerStateSampler 每秒推一次（变化时），共用层经 dm_thermal_now / dm_low_power_now 读
 extern "C" JNIEXPORT void JNICALL

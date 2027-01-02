@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2027 S2Arm contributors
+# 仅在测试分支复查回放和着色器路径，独立于签名任务。
+name: S2Arm replay checks
+on:
+  push:
+    branches: [android/replay-perf3, android/replay-perf4, android/replay-perf5, android/replay-perf6, android/replay-perf7]
+    paths:
+      - '.github/workflows/replay-check.yml'
+      - 'graphics/nvn/**'
+      - 'android/**'
+      - 'runtime/**'
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: GPU 提频热态复测策略
+        run: |
+          cc -std=gnu11 -Wall -Wextra -Werror -I android/native -o "$RUNNER_TEMP/gpu-turbo-policy" android/tests/gpu_turbo_policy_test.c
+          "$RUNNER_TEMP/gpu-turbo-policy"
+      - name: NVN replay and texture tests
+        run: |
+          make -f runtime/tests/mk/nvn_tex_core.mk BUILD="$RUNNER_TEMP" native-test-nvn_tex_core
+          make -f runtime/tests/mk/nvn_replay.mk -f - BUILD="$RUNNER_TEMP" replay-check <<'MAKE'
+          .RECIPEPREFIX := >
+          replay-check:
+          >$(CC) -O0 -Iruntime/include $(NVN_REPLAY_TEST_FLAGS) -o $(BUILD)/tests/replay $(NVN_REPLAY_TEST_SRC) -lm
+          MAKE
+          timeout 30 "$RUNNER_TEMP/tests/replay" --slow-window
+          timeout 30 "$RUNNER_TEMP/tests/replay" --pipe-memo
+          timeout 30 "$RUNNER_TEMP/tests/replay" --park-byres
+          timeout 120 "$RUNNER_TEMP/tests/replay" docs/直连_Vulkan回放接线表.tsv
+      - name: Android pipeline lookahead and ASan
+        if: always()
+        run: bash android/tools/nvk_pipe_async_draw_test.sh
+      - name: Android shader lookahead isolation
+        if: always()
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865"
+          bash android/tools/nvk_shader_peek_test.sh
+      - name: 验证后台编译中的短推演与超时
+        if: always()
+        run: python3 android/tests/nvk_shader_pool_test.py --peek-live
+
+  queue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 录制队列与唤醒负对照
+        run: bash android/tests/run_dq_queue.sh
+
+  vulkan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 安装 Vulkan 参考驱动和校验层
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers vulkan-validationlayers libvulkan-dev
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865"
+      - name: 纹理批量上传、回读、低内存和同步校验
+        run: |
+          headers="$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"
+          mkdir -p build/c883-ndk
+          cp -R "$headers/vulkan" "$headers/vk_video" build/c883-ndk/
+          export S2A_LAVAPIPE_ICD="$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)"
+          export S2A_VK_LAYER_DIR=/usr/share/vulkan/explicit_layer.d
+          export PYTHONPATH="$PWD/tools"
+          bash android/tests/vk/standalone/tex-upload-pool.sh
+
+  power:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: GPU 提频、收益复核、热保护与电池读数
+        run: |
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror -Iandroid/native \
+            android/tests/gpu_turbo_policy_test.c -o "$RUNNER_TEMP/policy"
+          "$RUNNER_TEMP/policy"
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror -Iandroid/native -pthread \
+            -DS2A_GPU_TURBO_TEST -DS2A_PRESENT_FPS_TEST android/tests/gpu_turbo_test.c \
+            android/native/{gpu_turbo,system_tuning,present_fps}.c -o "$RUNNER_TEMP/turbo"
+          timeout 60 "$RUNNER_TEMP/turbo"
+      - name: 安卓电池和热状态采样
+        if: always()
+        run: |
+          bash android/tools/system_power_test.sh
+          bash android/tools/power_state_test.sh

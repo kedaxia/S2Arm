@@ -21,6 +21,17 @@ static uint64_t g_tex_stg_high = 32ull << 20;   // 空闲池高水位（按 VkMe
 static uint64_t g_tex_stg_idle = 16ull << 20;   // 空闲 5s 后 trim 到的低水位
 static uint64_t g_tex_stg_pre  = 0;             // 会话开启预触字节数（nvk_stg_pretouch）
 static uint64_t g_tex_stg_last_ns;              // 最近一次取/还暂存块的时刻
+// 只让空闲块参与回收。沿用贴图回收的低内存门槛，读数失效或跨会话就回到原低水位。
+enum { TEX_STG_SEVERE_LOW_MB = 768 };
+static _Atomic uint64_t g_tex_stg_pressure_until;
+static _Atomic uint64_t g_tex_stg_severe_until;
+static void tex_stg_pressure(int valid, uint64_t avail) {
+    const uint64_t now = now_ns();
+    const int low = valid && avail < ((uint64_t)NVN_RECLAIM_LOW_MB << 20);
+    const int severe = valid && avail < ((uint64_t)TEX_STG_SEVERE_LOW_MB << 20);
+    atomic_store_explicit(&g_tex_stg_pressure_until, low ? now + 6000000000ull : 0, memory_order_relaxed);
+    atomic_store_explicit(&g_tex_stg_severe_until, severe ? now + 6000000000ull : 0, memory_order_relaxed);
+}
 static int g_tex_stg_used;                      // 本局已经取过暂存块：预触块在首次上传前不裁剪
 typedef void (*nvn_vk_dbg_stg_evict_hook_fn)(void *user);
 static _Atomic(nvn_vk_dbg_stg_evict_hook_fn) g_dbg_stg_evict_hook;
@@ -84,6 +95,7 @@ static void tex_stg_open(void) {
     g_tex_stg_bytes = 0;
     g_tex_stg_last_ns = now_ns();
     g_tex_stg_used = 0;
+    tex_stg_pressure(0, 0);
     pthread_mutex_unlock(&g_seg_mu);
 }
 
@@ -126,12 +138,20 @@ static void tex_stg_evict_one_locked(struct nvn_gpu_buf_s **out) {
     g_tex_stg_bytes -= old->bytes;
     *out = old;
 }
-static void tex_stg_trim_locked(void) {
+static void tex_stg_trim_locked_ex(int force_now) {
     if (!g_tex_stg_used) return;   // 预触是给首次贴图爆传的：第一次取块之前不裁，否则 5s 空闲就把预触块放掉了
-    if (g_seg_closed || g_tex_stg_bytes <= g_tex_stg_idle || !g_tex_stg_last_ns) return;
-    if (now_ns() - g_tex_stg_last_ns < 5000000000ull) return;
+    if (g_seg_closed || !g_tex_stg_bytes || !g_tex_stg_last_ns) return;
+    const uint64_t until = atomic_load_explicit(&g_tex_stg_pressure_until, memory_order_relaxed);
+    const uint64_t severe_until = atomic_load_explicit(&g_tex_stg_severe_until, memory_order_relaxed);
+    if (!force_now && !until && !severe_until && g_tex_stg_bytes <= g_tex_stg_idle) return;
+    const uint64_t now = now_ns();
+    const int severe = force_now || now < severe_until;
+    const int low = severe || now < until;
+    const uint64_t target = severe ? 0 : (low && g_tex_stg_idle > TEX_STG_MAX ? TEX_STG_MAX : g_tex_stg_idle);
+    const uint64_t idle_ns = severe ? 1000000000ull : (low ? 2000000000ull : 5000000000ull);
+    if (g_tex_stg_bytes <= target || (!force_now && now - g_tex_stg_last_ns < idle_ns)) return;
     struct nvn_gpu_buf_s *evict[TEX_STG_SLOTS]; uint32_t nevict = 0;
-    while (g_tex_nstg > 0 && g_tex_stg_bytes > g_tex_stg_idle && nevict < TEX_STG_SLOTS) tex_stg_evict_one_locked(&evict[nevict++]);
+    while (g_tex_nstg > 0 && g_tex_stg_bytes > target && nevict < TEX_STG_SLOTS) tex_stg_evict_one_locked(&evict[nevict++]);
     if (!nevict) return;
     pthread_mutex_unlock(&g_seg_mu);
     uint64_t freed = 0;
@@ -148,16 +168,17 @@ static void tex_stg_trim_locked(void) {
     if (freed) {
         char m[160];
         snprintf(m, sizeof m, "暂存空闲裁剪：释放 %u 块 %llu MB（高水位 %llu MB / 低水位 %llu MB）",
-                 nevict, (unsigned long long)(freed >> 20), (unsigned long long)(g_tex_stg_high >> 20), (unsigned long long)(g_tex_stg_idle >> 20));
+                 nevict, (unsigned long long)(freed >> 20), (unsigned long long)(g_tex_stg_high >> 20), (unsigned long long)(target >> 20));
         nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", m);
     }
     pthread_mutex_lock(&g_seg_mu);
 }
+static void tex_stg_trim_locked(void) { tex_stg_trim_locked_ex(0); }
 void tex_stg_tick(void) {
     static uint64_t next;   // 多线程只用来降频，竞争无害；原子读写免 TSan 报数据竞争
     const uint64_t now = now_ns();
     if (now < __atomic_load_n(&next, __ATOMIC_RELAXED)) return;
-    __atomic_store_n(&next, now + 1000000000ull, __ATOMIC_RELAXED);   // 每秒最多看一次；真正 trim 仍要 5s 空闲
+    __atomic_store_n(&next, now + 1000000000ull, __ATOMIC_RELAXED);   // 每秒最多看一次；正常空闲 5s，低余量 2s
     pthread_mutex_lock(&g_seg_mu);
     tex_stg_trim_locked();
     pthread_mutex_unlock(&g_seg_mu);
@@ -168,7 +189,16 @@ static int tex_stg_give(struct nvn_gpu_buf_s *b) {
     uint32_t nevict = 0;
     int kept = 0;
     pthread_mutex_lock(&g_seg_mu);
-    if (!g_seg_closed && b->bytes <= g_tex_stg_high) {
+    // 连续上传时没有两秒空档，原空闲裁剪一直没有机会。余量低时最多补到四个空闲块。
+    // 不动在用块、首次预触或池中旧块，超出部分走原有退还路径，避免一次集中销毁整池。
+    const uint64_t until = atomic_load_explicit(&g_tex_stg_pressure_until, memory_order_relaxed);
+    const uint64_t severe_until = atomic_load_explicit(&g_tex_stg_severe_until, memory_order_relaxed);
+    const uint64_t now = (until || severe_until) ? now_ns() : 0;
+    const int severe = severe_until && now < severe_until;
+    const int low = until && now < until;
+    const uint64_t cap = severe ? TEX_STG_MAX : (low ? 4ull * TEX_STG_MAX : g_tex_stg_high);
+    const int full = g_tex_stg_used && (severe || low) && g_tex_stg_bytes >= cap;
+    if (!full && !g_seg_closed && b->bytes <= g_tex_stg_high) {
         while (g_tex_nstg > 0 && (g_tex_nstg >= TEX_STG_SLOTS || g_tex_stg_bytes + b->bytes > g_tex_stg_high)) {
             struct nvn_gpu_buf_s *old = NULL; tex_stg_evict_one_locked(&old); if (old) evict[nevict++] = old;
         }
@@ -231,6 +261,9 @@ void nvn_vk_dbg_stg_cap(uint64_t high, uint64_t idle) {
     if (high) g_tex_stg_high = high;
     if (idle) g_tex_stg_idle = idle;
 }
+#ifdef S2A_TEST_STG_PRESSURE
+void nvn_vk_dbg_stg_pressure(uint64_t avail) { tex_stg_pressure(1, avail); }
+#endif
 void nvn_vk_dbg_stg_trim(void) {
     pthread_mutex_lock(&g_seg_mu);
     g_tex_stg_last_ns = now_ns() - 6000000000ull;

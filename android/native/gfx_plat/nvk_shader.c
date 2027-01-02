@@ -506,6 +506,8 @@ static int peek_subs_detach_all_locked(struct peek_sub *out, int cap) {
 }
 static void peek_subs_dispatch(const struct peek_sub *subs, int n, int ok, uint64_t cur_epoch);
 void rp_peek_on_shader_miss(void) __attribute__((weak));   // rp_peek.inc：前台现编前提前触发推演；隔离宿主用例不链它
+void rp_peek_on_shader_wait(void) __attribute__((weak));   // 在途等待期间，取库有积压时避让
+void rp_peek_on_shader_build(void) __attribute__((weak));  // 前台从库件创建设备对象前的短推演
 void rp_lf_prog_add(uint64_t ns) __attribute__((weak));   // rp_draw.c 长帧拆账「取程序」：慢路墙钟纳秒；隔离宿主用例不链它
 
 static void inflight_abort(const uint8_t identity[32]) {
@@ -758,7 +760,7 @@ static void fu_wait_done(uint64_t t0, int waited) {
 static int await_inflight(const uint8_t identity[32], struct entry **out) {
     *out = NULL;
     uint64_t t0 = mono_ms();
-    int warned = 0, waited = 0;
+    int warned = 0, waited = 0, peeked = 0;
     const uint32_t cap = fu_wait_cap_ms();
     pthread_mutex_lock(&g_progs_mu);
     for (;;) {
@@ -774,7 +776,8 @@ static int await_inflight(const uint8_t identity[32], struct entry **out) {
         if (!inflight_find_locked(identity)) { pthread_mutex_unlock(&g_progs_mu); fu_wait_done(t0, waited); return 0; }
         if (shader_stopped()) { pthread_mutex_unlock(&g_progs_mu); return -1; }
         waited = 1;
-        if (cap && mono_ms() - t0 >= cap) {
+        const uint64_t elapsed = mono_ms() - t0;
+        if (cap && elapsed >= cap) {
             pthread_mutex_unlock(&g_progs_mu);
             atomic_fetch_add_explicit(&g_fu_wait_cap, 1, memory_order_relaxed);
             fu_wait_done(t0, waited);
@@ -783,7 +786,19 @@ static int await_inflight(const uint8_t identity[32], struct entry **out) {
             if (nvn_unimpl("shader", "nvk_inflight_wait_cap", NULL) == 1) nvn_plat_log(NVN_PLAT_LOG_RED, "shader", b);
             return -2;
         }
-        if (!warned && mono_ms() - t0 >= 2000) {
+        // 短等待仍由发布直接唤醒。图形程序等到 6 ms 再借这段空档准备后续绘制，
+        // 只试一次，推演前放开程序表锁，回来重查发布和停止条件。
+        const int may_peek = !peeked && !t_cs_refl && (rp_peek_on_shader_wait || rp_peek_on_shader_build);
+        const uint32_t peek_ms = 6;
+        if (may_peek && elapsed >= peek_ms) {
+            peeked = 1;
+            pthread_mutex_unlock(&g_progs_mu);
+            if (rp_peek_on_shader_wait) rp_peek_on_shader_wait();
+            else rp_peek_on_shader_build();
+            pthread_mutex_lock(&g_progs_mu);
+            continue;
+        }
+        if (!warned && elapsed >= 2000) {
             warned = 1;
             pthread_mutex_unlock(&g_progs_mu);
             nvn_plat_log(NVN_PLAT_LOG_RED, "shader", "【红】同一程序的预热在途超过 2 秒，本笔绘制继续等（不重复准备、不跳过绘制）");
@@ -792,7 +807,9 @@ static int await_inflight(const uint8_t identity[32], struct entry **out) {
         }
         struct timespec dl;
         clock_gettime(CLOCK_MONOTONIC, &dl);
-        dl.tv_nsec += 20L * 1000000L;
+        uint32_t sleep_ms = may_peek ? peek_ms - (uint32_t)elapsed : 20;
+        if (cap && sleep_ms > cap - elapsed) sleep_ms = cap - (uint32_t)elapsed;
+        dl.tv_nsec += (long)sleep_ms * 1000000L;
         while (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
         (void)s2a_cond_wait_mono(&g_progs_cv, &g_progs_mu, &dl);
     }
@@ -3733,8 +3750,11 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
         lib_state, &draw, draw.attr_types, s->f.color_writes, &s->pc, &bytes, &len, s->tex_pool_n, s->samp_pool_n, prep.snap ? &prep : NULL, s->f.tex, s->f.ntex)) {
         lp_diag_add(LP_FG_HIT);
         struct entry *le = prep.entry;
-        if (!le) le = build_graphics(bytes, len, s->views, s->stages, s->identity, LP_BUILD_FG,
-                                    prep.revision ? &prep.options : NULL);
+        if (!le) {
+            if (mode == WR_FG && rp_peek_on_shader_build) rp_peek_on_shader_build();
+            le = build_graphics(bytes, len, s->views, s->stages, s->identity, LP_BUILD_FG,
+                                prep.revision ? &prep.options : NULL);
+        }
         if (le) {
             le->prog.z_raw = !lp_state_zremap(lib_state); le->prog.lib_sourced = 1;
             le->draw = draw;
@@ -3759,6 +3779,8 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
         if (!transient_fail) libpack_mark_bad(s->identity, NULL);
     }
     if (!bytes && mode == WR_BG_LIB) return NULL;   // 推演取库（peek_fetch_one）：只取库，不现编
+    // 离线库或磁盘缓存只提供字节，仍要走下面的 build。后台工作线程不能读回放游标。
+    if (bytes && mode == WR_FG && rp_peek_on_shader_build) rp_peek_on_shader_build();
     if (!bytes) {
         if (mode == WR_FG && rp_peek_on_shader_miss) rp_peek_on_shader_miss();   // 前台即将现编：先往后推演，让后台并行编后续程序与管线
         if (mode == WR_FG) lp_gate_probe(s);   // 只读读数：被状态闸挡下的程序，库里其实有没有（nvk_gate_probe=1 才探）

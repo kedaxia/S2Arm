@@ -311,16 +311,21 @@ nvn_gpu_rc nvn_gpu_tex_upload_blocklinear(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32
         groups > g.dev->properties.limits.maxComputeWorkGroupCount[0] ||
         g.dev->properties.limits.minStorageBufferOffsetAlignment > UINT32_MAX) { fallback = 4; why = "device_limits"; }
     if (why) return deswizzle_fallback(c, t, level, layer, src, row, rows, slices, fallback, why);
-    // 非 BC 小片（默认 <= 16 KiB）：栈上 CPU 解排直进 COPY_SRC_HOST_UPLOAD -> tex_batch_record，消除数千次微小 compute dispatch 与串行屏障。
+    // 非 BC 小片已经排除格式展开、深度替换和分面上传。直接解排到本段暂存，
+    // 和普通 tex_upload 共用拷图及批次边界，省掉线性中间片、再次拷贝与大栈帧。
     if (!t->bc_decoded && g_deswizzle.batch_on && linear <= g_deswizzle.min_bytes) {
-        uint8_t stack_buf[DESW_CPU_STACK_MAX];
-        uint8_t *dst = linear <= sizeof stack_buf ? stack_buf : malloc((size_t)linear);
-        if (!dst) return dwz_fail(NVN_GPU_E_OOM, "小片解排分配失败");
+        if (c->wb_active) xfer_batch_flush(c);
+        if (c->bcb_active) bc_batch_flush(c);
+        if (!rc_is(c->sticky, NVN_GPU_OK)) return c->sticky;
+        const uint32_t copy_align = bpb > 4 && !(bpb & (bpb - 1)) ? bpb : 4;
+        nvn_gpu_slice sl;
+        nvn_gpu_err e = {0};
+        if (!rc_is(nvn_gpu_arena_alloc(c, linear, copy_align, &sl, &e), NVN_GPU_OK))
+            return dwz_fail(e.rc.code, e.why);
+        if (nvn_deswizzle(&t->original_desc, level, layer, src, sl.cpu, row))
+            return dwz_fail(NVN_GPU_E_ARG, "小片解排失败");
         NVNcopyRegion region = {0, 0, 0, (int)(t->w >> level ? t->w >> level : 1), (int)(t->h >> level ? t->h >> level : 1), (int)slices};
-        int drc = nvn_deswizzle(&t->original_desc, level, layer, src, dst, row);
-        if (!drc) nvn_gpu_tex_upload(c, t, level, layer, &region, dst, row, linear);
-        if (dst != stack_buf) free(dst);
-        if (drc) return dwz_fail(NVN_GPU_E_ARG, "小片解排失败");
+        copy_buf_tex_impl(c, sl.buf, sl.off, row, linear, t, level, layer, &region, COPY_FACE_DEFAULT, COPY_SRC_HOST_UPLOAD);
         if (rc_is(c->sticky, NVN_GPU_OK)) __atomic_add_fetch(&g_desw_stat[0], 1, __ATOMIC_RELAXED);
         return c->sticky;
     }

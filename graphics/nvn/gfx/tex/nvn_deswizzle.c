@@ -120,12 +120,16 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
     //   the y terms of gob_off are common to all four, so from the column's start (gob_off(0, y)) they sit at gob_off(16, 0) / gob_off(32, 0) / gob_off(48, 0)
     //   — taken from the same formula, not hand-derived (the GPU kernel k_nvn_deswz does the same addressing per 16-byte piece). Computed once per call
     uint32_t o1 = gob_off(16, 0), o2 = gob_off(32, 0), o3 = gob_off(48, 0);
+    // 同一行跨一列只变 nvn_bl_offset 的 (x / 64) * block 项。
+    // 3D 的块深也计入列距；行首仍用实际排布宽度 lb（含稀疏填充）。
+    const uint64_t stride = (512ull << th) << td;
     for (uint32_t z = 0; z < slices; z++)
         for (uint32_t y = first; y < rows; y++) {
             uint8_t *row = lin + ((size_t)z * rows + y) * pitch;
+            uint64_t column = nvn_bl_offset(0, y, z, lb, rows, th, td);
             uint32_t x = 0;
-            for (; x + 64 <= row_bytes; x += 64) {                    // whole GOB columns: the four 16-byte pieces straight to their addresses, one offset computation per column
-                uint8_t *p = bl + nvn_bl_offset(x, y, z, lb, rows, th, td);
+            for (; x + 64 <= row_bytes; x += 64, column += stride) {
+                uint8_t *p = bl + column;
                 if (to_linear) {
                     memcpy(row + x, p, 16); memcpy(row + x + 16, p + o1, 16); memcpy(row + x + 32, p + o2, 16); memcpy(row + x + 48, p + o3, 16);
                 } else {
@@ -134,7 +138,7 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
             }
             for (; x < row_bytes; x += 16) {                          // 16-byte segments: 16 bytes are contiguous within a GOB, and 16 divides all block widths
                 uint32_t n = row_bytes - x < 16 ? row_bytes - x : 16;
-                uint8_t *p = bl + nvn_bl_offset(x, y, z, lb, rows, th, td);
+                uint8_t *p = bl + column + gob_off(x % 64, 0);
                 if (to_linear) memcpy(row + x, p, n); else memcpy(p, row + x, n);
             }
         }
