@@ -5433,7 +5433,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     }
     gfx_enter();
     uint64_t t0 = now_ns();
-#if defined(__ANDROID__)
+#if defined(__ANDROID__)   // 只给安卓：Android 诊断行采集上屏线程 CPU 时间
     // 和整帧同一对上屏入口取差。线程变了就没有可比的 CPU 时钟。
     static pthread_t lf_prev_thread;
     static uint64_t lf_prev_cpu;
@@ -5541,7 +5541,7 @@ presented:
         {   // long-frame log: this frame's items are first recorded into the ring; whether to print is decided 8 frames later, once the GPU time has arrived (see below)
             static uint64_t plns, ppns, pup, prup, pub; uint64_t lns, pns, up, rup, ub; nvn_be_create_ns(&lns, &pns); nvn_be_pkg_stats(&up, &rup); ub = nvn_be_upload_bytes();
             lf_rec *r = &g_lf[f % LFN]; r->f = f; r->fr = fr; r->nv = nv; r->t_s = (now_ns() - g_t0_ns) / 1e9; r->pso = (unsigned)(pso_ - ppso); r->lib = (unsigned)(lib_ - plib);
-#if defined(__ANDROID__)
+#if defined(__ANDROID__)   // 只给安卓：填充 Android 专用长帧拆账字段
             r->work_ms = prev_out >= prev_in && prev_out <= t0 ? wk : -1.0;
             r->thread_ms = lf_thread_ms;
 #endif
@@ -5593,7 +5593,7 @@ presented:
                 snprintf(wts, sizeof wts, "; waits in submit: GPU %.1f ms, compile %.1f ms, locks %.1f ms, other threads %.1f ms (condition %.1f, queue %.1f, join %.1f), sleep %.1f ms, other %.1f ms, not split %.1f ms; present side: drawable %.1f ms, acquire %.1f ms, present queue %.1f ms",
                          w[S2A_HLW_GPU], w[S2A_HLW_BUILD], w[S2A_HLW_LOCK], w[S2A_HLW_COND] + w[S2A_HLW_QUEUE] + w[S2A_HLW_JOIN], w[S2A_HLW_COND], w[S2A_HLW_QUEUE], w[S2A_HLW_JOIN],
                          w[S2A_HLW_SLEEP], w[S2A_HLW_OTHER] + w[S2A_HLW_SWAP], rest > 0 ? rest : 0, r->pw_ms[0], r->pw_ms[1], r->pw_ms[2]); }
-#elif defined(__ANDROID__)
+#elif defined(__ANDROID__)   // 只给安卓：输出 Android 长帧 CPU 拆账
               snprintf(wts, sizeof wts, "; present thread cpu %.1f ms, previous present %.1f ms, outside present %.1f ms, drawable %.1f ms, acquire %.1f ms, present queue %.1f ms",
                        r->thread_ms, r->work_ms >= 0 ? r->fr - r->work_ms : -1.0, r->work_ms,
                        r->pw_ms[0], r->pw_ms[1], r->pw_ms[2]);
@@ -5605,7 +5605,7 @@ presented:
         uint64_t g0, g1; if (frame_rec() && nvn_be_gpu_span(f - 8, &g0, &g1)) { trow(f - 8, "@gpu_beg_ms", (g0 - g_t0_ns) / 1e6); trow(f - 8, "@gpu_end_ms", (g1 - g_t0_ns) / 1e6); } }
     // 撑不住就问玩家（runtime/src/qprompt.c）：每帧喂本帧绘制数、在放视频、过场标记（满屏判据结果由宿主侧自己读 mtl_fit_last）
     s2a_qp_frame((uint32_t)(dr - prev_draw), g_vid.on, dm_fps_state && __atomic_load_n((uint32_t *)(dm_fps_state + 4), __ATOMIC_RELAXED), atomic_load(&g_game_itv));
-#if defined(__ANDROID__)
+#if defined(__ANDROID__)   // 只给安卓：保存 Android 上屏线程的上一帧 CPU 时间
     lf_prev_thread = lf_thread;
     lf_prev_cpu = lf_cpu;
 #endif

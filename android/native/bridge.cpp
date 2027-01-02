@@ -1554,7 +1554,7 @@ extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_memoryWarning(JNIEnv *, jclass) {
     s2a_android_dguard_memory_warning();
     if (nvn_vk_memory_pressure) nvn_vk_memory_pressure();
-#ifdef __ANDROID__
+#ifdef __ANDROID__   // 只给安卓：bionic 的 M_PURGE 用于归还空闲原生堆页
     mallopt(M_PURGE, 0);
 #endif
 }

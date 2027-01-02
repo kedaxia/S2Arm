@@ -16646,7 +16646,7 @@ static VkImageAspectFlags copy_face_aspect(const struct nvn_gpu_tex_s *t) {
 enum { COPY_FACE_DEFAULT = 0, COPY_FACE_DEPTH_F32 = 1, COPY_FACE_STENCIL = 2 };
 enum { COPY_SRC_GPU = 0, COPY_SRC_DESWIZZLE = 1, COPY_SRC_HOST_UPLOAD = 2, COPY_SRC_DESWIZZLE_BATCH = 3 };
 #include "nvn_tex_reclaim.h"
-#ifdef __ANDROID__
+#ifdef __ANDROID__   // 只给安卓：采集 Android 进程 RSS 与 bionic malloc 堆统计
 #include <sys/resource.h>
 #include <malloc.h>
 #endif
@@ -19191,7 +19191,7 @@ static void ma_tick(void) {
     if (at > 0 && (size_t)at < sizeof line && have_mem)
         at += snprintf(line + at, sizeof line - (size_t)at, " | avail=%.0fMiB", (double)av / 1048576.0);
     if (at > 0) nvn_plat_log(NVN_PLAT_LOG_INFO, "mem", line);
-#ifdef __ANDROID__
+#ifdef __ANDROID__   // 只给安卓：getrusage 与 mallinfo 提供 Android 进程内存诊断
     // 这条短行也进玩家诊断包。只在显存账线程读进程累计量，不在提交线程查系统文件。
     struct rusage ru;
     if (s2a_log_text && getrusage(RUSAGE_SELF, &ru) == 0) {
