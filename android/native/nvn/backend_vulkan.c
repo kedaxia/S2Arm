@@ -11600,6 +11600,7 @@ static nvn_gpu_rc pipe_get_inner(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_p
 }
 
 nvn_gpu_rc nvn_gpu_pipe_get(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_pipe *out, nvn_gpu_err *err) {
+    if (t_warm_scope) canon_yield_to_draw();   // 绘制路径建管线时后台预热先让路（在会话准入之外，不拖住关闭）
     if (!pipe_call_enter(err)) return rc(NVN_GPU_E_STOPPED);
 #if defined(S2A_BACKEND_PIPE_CALL_TEST)
     pipe_call_test_gate();
@@ -11859,6 +11860,7 @@ static nvn_gpu_rc cpipe_get_inner(const nvn_gpu_stage_desc *cs, int mode, nvn_gp
 }
 
 nvn_gpu_rc nvn_gpu_cpipe_get(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pipe *out, nvn_gpu_err *err) {
+    if (t_warm_scope) canon_yield_to_draw();   // 绘制路径建管线时后台预热先让路（在会话准入之外，不拖住关闭）
     if (!pipe_call_enter(err)) return rc(NVN_GPU_E_STOPPED);
 #if defined(S2A_BACKEND_PIPE_CALL_TEST)
     pipe_call_test_gate();
