@@ -2,6 +2,7 @@
 # Copyright 2026 S2Arm contributors
 # 公开仓 CI：只用 GitHub 托管 runner，不依赖维护者机器、私有 secret 和 S2A_PRIVATE_TOOLS。
 #   linux：平台无关的快速门禁；macos：贡献者自检 tools/contrib_check.sh（第一层；第二层由维护者在合入列车里跑）。
+#   fork（kedaxia/S2Arm）：只跑 linux 作业；macos 作业只在官方仓 jhaizhou-ops/S2Arm 运行，本 fork 不构建 Mac / iPhone。
 name: ci
 on:
   pull_request:
@@ -34,9 +35,15 @@ jobs:
         run: python3 tests/sysdata_synth_tar_test.py
       - name: 公开仓扫描（全量）
         run: python3 tools/public_repo_scan.py --repo . --ref HEAD --path . --format gate
+      - name: fork 发布策略测试（Android / Windows / fork CI）
+        run: |
+          bash tests/android_release_policy_test.sh
+          bash tests/windows_release_policy_test.sh
+          bash tests/fork_ci_policy_test.sh
   macos:
     # 私有仓 macOS 分钟按 10 倍计：私有时只在手动触发时跑，转公开后自动跑
-    if: ${{ github.event.repository.private == false || github.event_name == 'workflow_dispatch' }}
+    # fork（kedaxia/S2Arm）不构建 Mac / iPhone：macos 作业只在官方仓运行
+    if: ${{ github.repository == 'jhaizhou-ops/S2Arm' && (github.event.repository.private == false || github.event_name == 'workflow_dispatch') }}
     runs-on: macos-26
     timeout-minutes: 60
     steps:

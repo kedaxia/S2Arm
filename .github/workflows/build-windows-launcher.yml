@@ -15,6 +15,7 @@ permissions:
 jobs:
   prepare-assets:
     name: Prepare shared assets (fonts, tzdata, Android identity)
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -52,6 +53,7 @@ jobs:
 
   build-windows:
     name: Build Windows Installer (x64)
+    if: ${{ github.ref == 'refs/heads/main' }}
     needs: prepare-assets
     runs-on: windows-latest
     timeout-minutes: 90
@@ -132,6 +134,8 @@ jobs:
           # 4. Pinned zstd-v1.5.7-win64
           $zstdZip = Join-Path $env:RUNNER_TEMP 'zstd-v1.5.7-win64.zip'
           Invoke-WebRequest -Uri 'https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip' -OutFile $zstdZip
+          $zstdHash = (Get-FileHash $zstdZip -Algorithm SHA256).Hash.ToLower()
+          if ($zstdHash -ne 'acb4e8111511749dc7a3ebedca9b04190e37a17afeb73f55d4425dbf0b90fad9') { throw "zstd hash mismatch: $zstdHash" }
           Expand-Archive -Path $zstdZip -DestinationPath $env:RUNNER_TEMP -Force
           $zstdDir = Join-Path $env:RUNNER_TEMP 'zstd-v1.5.7-win64'
           if (-not (Test-Path (Join-Path $zstdDir 'zstd.exe'))) { throw "zstd.exe not found in $zstdDir" }
@@ -239,6 +243,11 @@ jobs:
           CUSTOM_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
+          SOURCE_SHA=$(git rev-parse HEAD)
+          if [[ "$SOURCE_SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::Checked-out source does not match the workflow event commit."
+            exit 1
+          fi
           EXE=$(find "$RUNNER_TEMP/dist" -maxdepth 1 -name '*.exe' | head -n 1)
           test -f "$EXE"
           NAME=$(basename "$EXE")
@@ -246,7 +255,7 @@ jobs:
           DATE_STR=$(date -u +%Y%m%d)
           TAG="${CUSTOM_TAG:-windows-${DATE_STR}-r${GITHUB_RUN_NUMBER}}"
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          基于上游主线 \`96c8bfc\`（2026-12-30）云端构建的 Windows x64 启动器与出包安装包（含安卓出包完整工具链，不含 Mac 端 iOS 预编壳）。
+          基于主线提交 \`${SOURCE_SHA}\` 云端构建的 Windows x64 启动器与出包安装包（含安卓出包完整工具链，不含 Mac 端 iOS 预编壳）。
 
           ### 相比官方 v0.8.6（2026-12-25）的 Windows 端核心更新
           - **启动器交互**：游戏库繁忙时「添加游戏」不再灰掉或无响应，显示等待任务并支持取消；删除游戏与清理缓存改为秒移回收站后台真删；Windows 诊断导出提速并收录直连抽取日志；补充杀软主动防御排查提示。
@@ -259,6 +268,6 @@ jobs:
           EOF
           gh release create "$TAG" "${EXE}#${NAME}" \
             -R "$GITHUB_REPOSITORY" \
-            --target main \
+            --target "$SOURCE_SHA" \
             --title "S2Arm Windows (${TAG})" \
             --notes-file "$RUNNER_TEMP/notes.md"
