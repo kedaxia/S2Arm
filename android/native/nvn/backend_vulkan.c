@@ -17795,6 +17795,17 @@ static void bc_pool_drain(void) {   // 设备拆除前
     pthread_mutex_unlock(&g_bcpool_mu);
 }
 void nvn_vk_bc_pool_trim(void) { bc_pool_drain(); }
+void nvn_vk_memory_pressure(void);
+void nvn_vk_memory_pressure(void) {
+    const uint64_t until = now_ns() + 6000000000ull;
+    atomic_store_explicit(&g_tex_stg_pressure_until, until, memory_order_relaxed);
+    atomic_store_explicit(&g_tex_stg_severe_until, until, memory_order_relaxed);
+    if (!g_open) return;
+    pthread_mutex_lock(&g_seg_mu);
+    tex_stg_trim_locked_ex(1);
+    pthread_mutex_unlock(&g_seg_mu);
+    nvn_vk_bc_pool_trim();
+}
 static void bc_pool_stats(uint64_t *hit, uint64_t *miss, uint64_t *bytes, int *n) {
     pthread_mutex_lock(&g_bcpool_mu); *hit = g_bcpool_hit; *miss = g_bcpool_miss; *bytes = g_bcpool_bytes; *n = g_bcpool_n; pthread_mutex_unlock(&g_bcpool_mu);
 }
@@ -19171,6 +19182,12 @@ static void ma_tick(void) {
     uint64_t av = 0, tot = 0;
     const int have_mem = nvn_gpu_mem_info(&av, &tot);
     tex_stg_pressure(have_mem, av);
+    if (have_mem && av < ((uint64_t)TEX_STG_SEVERE_LOW_MB << 20)) {
+        pthread_mutex_lock(&g_seg_mu);
+        tex_stg_trim_locked();
+        pthread_mutex_unlock(&g_seg_mu);
+        nvn_vk_bc_pool_trim();
+    }
     if (at > 0 && (size_t)at < sizeof line && have_mem)
         at += snprintf(line + at, sizeof line - (size_t)at, " | avail=%.0fMiB", (double)av / 1048576.0);
     if (at > 0) nvn_plat_log(NVN_PLAT_LOG_INFO, "mem", line);
