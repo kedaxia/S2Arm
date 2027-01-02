@@ -351,9 +351,14 @@ static void *gpu_turbo_main(void *arg) {
                                  state.gpu_permille / 10);
                     }
                 } else if (state.why == S2A_TURBO_WHY_NOT_GPU || state.why == S2A_TURBO_WHY_RECHECK) {
-                    snprintf(text, sizeof text, "GPU 锁频关 原因=%s，冷却最长 %u 秒，%s",
-                             why_text(state.why), (unsigned)((state.cool_until_ns - now) / 1000000000ull),
-                             state.probe_at_ns ? "每秒复核负载" : "本轮不提前恢复");
+                    if (state.probe_at_ns > now) {
+                        snprintf(text, sizeof text, "GPU 锁频关 原因=%s，冷却最长 %u 秒，%u 秒后复核负载",
+                                 why_text(state.why), (unsigned)((state.cool_until_ns - now) / 1000000000ull),
+                                 (unsigned)((state.probe_at_ns - now) / 1000000000ull));
+                    } else {
+                        snprintf(text, sizeof text, "GPU 锁频关 原因=%s，冷却最长 %u 秒，本轮不提前恢复",
+                                 why_text(state.why), (unsigned)((state.cool_until_ns - now) / 1000000000ull));
+                    }
                 } else {
                     snprintf(text, sizeof text, "GPU 锁频关 原因=%s%s", why_text(state.why),
                              state.latched ? "，本局不再出手" : "");
