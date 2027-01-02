@@ -668,6 +668,19 @@ static void test_adaptive_cool(void) {
     CHECK(sim_run_gpu(&s, 16, 35 * MS, 4 * 8));
     CHECK(!sim_run_gpu(&s, 16, 12 * MS, 4 * 5));
     CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 25));
+    CHECK(sim_run_gpu(&s, 16, 35 * MS, 4 * 4));
+
+    // P0-1：提前复测经收益确认（BENCH_DONE）后清除试用标记；后续若因非 GPU 退出，仍享受 8s 提前复测。
+    reach_recheck(&s, 1);
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 8 - 1));
+    CHECK(sim_tick_gpu(&s, 16, 35 * MS));
+    CHECK(s.st.early_probe == 1);
+    CHECK(sim_run_gpu(&s, 24, 16 * MS, 4 * 15) && s.st.bench == S2A_TURBO_BENCH_DONE);
+    CHECK(s.st.early_probe == 0);
+    CHECK(!sim_run_gpu(&s, 16, 12 * MS, 4 * 5));
+    CHECK(s.st.why == S2A_TURBO_WHY_NOT_GPU);
+    CHECK(!sim_run_gpu(&s, 16, 35 * MS, 4 * 8 - 1));
+    CHECK(sim_tick_gpu(&s, 16, 35 * MS));
 
     reach_recheck(&s, 1);
     sim_cap(&s, CAP0); s.avg_khz = CAP0;
